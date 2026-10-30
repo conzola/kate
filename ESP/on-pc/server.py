@@ -25,6 +25,12 @@ What the ESP32 does
                   audio, so nothing is polled. If nothing happens within `wait` seconds it answers
                   204 (a heartbeat: "the server is alive") and the ESP opens a new one.
 
+Music
+  "Hey Kate, play Bohemian Rhapsody" resolves the best YouTube match, downloads the
+  audio with yt-dlp, resamples it to 24 kHz mono with PyAV, and appends it to the same
+  WAV reply as the spoken confirmation. The reply carries "X-Music: 1" so the sketch
+  knows to keep the wake word running while it plays (say "Hey Kate" to stop the music).
+
 Every reply (also the empty 204 ones) carries "X-Volume: 0..100", the speaker volume
 the user asked for ("louder", "set the volume to 30"...). The ESP applies it before playing.
 A reply with audio also carries "X-Latency", the same timing line that is printed here,
@@ -46,7 +52,7 @@ import numpy as np
 import soundfile as sf
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
-from starlette.concurrency import run_in_threadpool
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 ROOT = Path(__file__).resolve().parents[2]  # .../kate, where ASR/, LLM/ and TTS/ live
 sys.path.append(str(ROOT))
@@ -54,8 +60,12 @@ sys.path.append(str(ROOT))
 from ASR.main import model as asr_model, warmup as warmup_asr
 from LLM.automatization import quick_command, scheduler_loop   # quick_command: 'delete all my news automations'
 from LLM.main import ask, reset_memory, split_continue
-from LLM.tools import effective_volume, timer_loop   # speaker volume + timers, reminders, alarms
+from LLM.music import DOWNLOAD_TIMEOUT, MusicJob, display_title as music_title, pcm_chunks
+from LLM.tools import (clear_music_requests, effective_volume, set_audio_target,
+                       take_music_request, timer_loop)
 from TTS.main import SAMPLE_RATE as TTS_RATE, stream_generate_audio, warmup
+
+set_audio_target("esp32")        # play_music queues a job instead of opening the PC browser
 
 ESP_RATE = 16000                 # what the ESP32 sends
 MIN_AUDIO_SECONDS = 0.3          # shorter than this is treated as "nothing heard"
@@ -199,17 +209,24 @@ def decide(text: str):
 
 def process_turn(pcm: bytes):
     if len(pcm) < 2:                 # the ESP32 renewing its idle, pre-opened connection
-        return None, False, None
+        return None, False, None, None
     with _PIPE_LOCK:
+        clear_music_requests()       # never replay a job left over from a failed turn
         t0 = time.monotonic()
         text = transcribe(pcm)
         t1 = time.monotonic()
         print(f"You: {text!r}  ({len(pcm) / 2 / ESP_RATE:.1f}s of audio, ASR {t1 - t0:.2f}s)")
         reply, keep_going = decide(text)
+        music = take_music_request()
+        if music is not None:
+            # The tool result is not spoken: the host says its own short confirmation
+            # and then streams the music in the same WAV response.
+            keep_going = False
+            reply = f"Playing {music_title(music.request.title)}."
         t2 = time.monotonic()
         print(f"Kate: {reply!r}  (LLM {t2 - t1:.2f}s, continue={keep_going})")
     timing = {"t_asr_start": t0, "t_asr_done": t1, "asr": t1 - t0, "llm": t2 - t1}
-    return reply, keep_going, timing
+    return reply, keep_going, timing, music
 
 
 _chime_cache = None
@@ -254,6 +271,71 @@ def audio_stream(text: str, chime: bool = False):
     yield from tts_pcm_chunks(text)
 
 
+async def music_response(http_request: Request, job: MusicJob, timing: dict):
+    """Speak a short confirmation, then stream the music behind it.
+
+    The download started when play_music ran, so it usually overlaps the LLM
+    turn and the confirmation. The response stays a single WAV stream at the
+    TTS rate; the sketch sees only a normal reply with X-Music: 1.
+    """
+    title = music_title(job.request.title)
+    confirmation = f"Playing {title}."
+    chunks = tts_pcm_chunks(confirmation)
+    first = await run_in_threadpool(_pull_first, chunks)
+    latency = format_latency(timing, time.monotonic() - timing["t_asr_done"])
+    print(f"Music: {job.request.title} ({job.request.webpage_url})")
+    print(f"Latency: {latency}")
+    log_line("Kate", confirmation)
+    headers = reply_headers(False, latency)
+    headers["X-Music"] = "1"
+
+    async def stream():
+        yield wav_header(TTS_RATE)
+        yield b"\x00\x00" * int(TTS_RATE * HEAD_PAD_SECONDS)
+        if first is not None:
+            yield first
+            async for chunk in iterate_in_threadpool(chunks):
+                yield chunk
+
+        # The job was started in play_music; give it time to finish. Send a
+        # little silence while waiting so the ESP's HTTP reader never times out
+        # (and so "Hey Kate" can still interrupt the wait).
+        deadline = time.monotonic() + DOWNLOAD_TIMEOUT
+        silence = b"\x00\x00" * int(TTS_RATE * 0.25)
+        while not job.done.is_set():
+            if await http_request.is_disconnected():
+                return
+            if time.monotonic() >= deadline:
+                break
+            yield silence
+            await asyncio.sleep(0.25)
+        if job.error is not None or job.path is None:
+            print(f"Music failed: {job.error}")
+            async for chunk in iterate_in_threadpool(
+                    tts_pcm_chunks("Sorry, I could not load that song.")):
+                yield chunk
+            return
+
+        source = pcm_chunks(job.path)
+        try:
+            # iterate_in_threadpool waits for the decoding thread before a
+            # disconnect cancels the request, so the generator is never closed
+            # while it is still running.
+            async for chunk in iterate_in_threadpool(source):
+                if await http_request.is_disconnected():
+                    break
+                yield chunk
+        except Exception as exc:
+            print(f"Music stream failed: {exc}")
+            async for chunk in iterate_in_threadpool(
+                    tts_pcm_chunks("Sorry, the music stopped.")):
+                yield chunk
+        finally:
+            source.close()
+
+    return StreamingResponse(stream(), media_type="audio/wav", headers=headers)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print("Warming up speech recognition...")
@@ -288,7 +370,9 @@ async def talk(request: Request):
     pcm = bytearray()
     async for chunk in request.stream():
         pcm.extend(chunk)
-    reply, keep_going, timing = await run_in_threadpool(process_turn, bytes(pcm))
+    reply, keep_going, timing, music = await run_in_threadpool(process_turn, bytes(pcm))
+    if music is not None:
+        return await music_response(request, music, timing)
     if not reply:
         latency = format_latency(timing) if timing else None
         if latency:

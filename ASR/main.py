@@ -69,6 +69,14 @@ def wav_to_array(wav_bytes: bytes):
     return data.astype(np.float32) / 32768.0, sr
 
 
+def warmup() -> None:
+    """Call once at startup: the first transcription allocates buffers and is slow."""
+    try:
+        model.transcribe(audio=(np.zeros(16000, dtype=np.float32), 16000), language="English")
+    except Exception as exc:      # a silent clip is not worth failing the whole server
+        print(f"ASR warmup skipped: {exc}")
+
+
 def asr():
     audio = wav_to_array(record_wav())  # records until you stop talking, nothing saved to disk
 

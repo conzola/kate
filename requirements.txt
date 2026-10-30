@@ -28,6 +28,10 @@ fastapi==0.143.0
 uvicorn==0.54.0
 python-multipart==0.0.32
 
+# --- music playback (ESP/on-pc/server.py and LLM/music.py) ------------------
+yt-dlp>=2026.10.26       # YouTube search/download; keep this fresh, YouTube changes often
+av==19.0.2               # FFmpeg libraries as a wheel: decode/resample to 24 kHz PCM
+
 # --- networking + system ----------------------------------------------------
 requests==2.34.2         # weather, news, and all the extra tools in LLM/tools.py
 psutil==7.2.2            # optional: used by the pc_status tool

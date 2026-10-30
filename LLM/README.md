@@ -2,13 +2,13 @@
 
 # Kate · LLM
 
-**The local brain of a 300-tool voice assistant.**
+**The local brain of a 304-tool voice assistant.**
 
 One model. Plain-text tags. No cloud LLM calls.
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![LM Studio](https://img.shields.io/badge/LM%20Studio-local-6E56CF)
-![Tools](https://img.shields.io/badge/tools-300-16A34A)
+![Tools](https://img.shields.io/badge/tools-304-16A34A)
 ![License](https://img.shields.io/badge/license-MIT-0EA5E9)
 
 </div>
@@ -17,7 +17,7 @@ One model. Plain-text tags. No cloud LLM calls.
 >
 > `ask()` sends the turn to a local model. The model replies in plain text and drops tool tags inline, like `<get_weather; "Prague"/>`. Before anything is spoken, Python replaces those tags with live results. The model never has to *know* today's weather, the news, or the time — it only has to know **how to ask**.
 
-This folder is the LLM layer of [Kate](../README.md): the part between speech recognition and speech synthesis. It owns the conversation, the 300-tool catalog, and the scheduler that runs little workflows later on its own.
+This folder is the LLM layer of [Kate](../README.md): the part between speech recognition and speech synthesis. It owns the conversation, the 304-tool catalog, and the scheduler that runs little workflows later on its own.
 
 ---
 
@@ -42,18 +42,19 @@ This folder is the LLM layer of [Kate](../README.md): the part between speech re
 | **Model** | Any OpenAI-compatible server. Default: [LM Studio](https://lmstudio.ai/) + `qwen3.5-4b` |
 | **Endpoint** | The LM Studio URL configured by `LM_URL` in `main.py` — loopback or a LAN host |
 | **Tool protocol** | Prompt-driven inline tags — **not** native function calling |
-| **Tool catalog** | **300** Python functions returning speech-ready strings |
+| **Tool catalog** | **304** Python functions returning speech-ready strings |
 | **Automation blocks** | Any registered tool; the same catalog powers chat and schedules |
 | **Memory** | Last 12 messages (6 exchanges); reset after 10 minutes idle |
-| **Dependencies** | `requests`; `psutil` is optional (only for `pc_status`) |
+| **Dependencies** | `requests`; `psutil` is optional (only for `pc_status`); `yt-dlp` + `av` for music playback |
 
-### The three modules
+### The modules
 
 | File | Responsibility |
 |---|---|
 | [`main.py`](main.py) | One turn: prompt assembly, LM Studio call, streaming, memory, `/continue` |
-| [`tools.py`](tools.py) | 300 tool functions, the tool spec catalog, tag parser, timers and personal data |
+| [`tools.py`](tools.py) | 304 tool functions, the tool spec catalog, tag parser, timers and personal data |
 | [`automatization.py`](automatization.py) | Recurring workflows, trigger parsing, the scheduler and automation tags |
+| [`music.py`](music.py) | YouTube search, cached download and PyAV decoding for `play_music` |
 
 ### Why this design is interesting
 
@@ -129,7 +130,7 @@ flowchart LR
     F --> G["resolve_tool_tags()"]
     G --> H["spoken text<br/>+ /continue"]
     H --> I["TTS / speaker"]
-    G -. "HTTP + local JSON" .-> J["300 tools"]
+    G -. "HTTP + local JSON" .-> J["304 tools"]
     F -. "writes" .-> K["automatizations.json"]
     K -. "read by" .-> L["scheduler_loop()"]
     L -. "runs later" .-> J
@@ -195,7 +196,7 @@ Unknown tool names and tags that are never closed are **left as text**, not exec
 
 ## The tool catalog
 
-**300 tools**, grouped by what they are for. Each one returns a short string designed to be spoken, not raw JSON.
+**304 tools**, grouped by what they are for. Each one returns a short string designed to be spoken, not raw JSON.
 
 <details open>
 <summary><b>Time, weather & sky</b> · 35 tools</summary>
@@ -371,7 +372,7 @@ Unknown tool names and tags that are never closed are **left as text**, not exec
 </details>
 
 <details>
-<summary><b>Knowledge & language</b> · 30 tools</summary>
+<summary><b>Knowledge & language</b> · 29 tools</summary>
 
 | Tool | What it does |
 |---|---|
@@ -383,7 +384,6 @@ Unknown tool names and tags that are never closed are **left as text**, not exec
 | `word_finder` | Synonyms, opposites, rhymes or similar-sounding words |
 | `today_in_history` | Events that happened on this day |
 | `book_search` | Find a book, its author and what it is about |
-| `music_artist` | Facts about an artist or band |
 | `anime_info` | Year, episode count, rating and synopsis of an anime |
 | `pokemon_info` | Pokédex type, size, abilities and description |
 | `random_wikipedia` | Summary of a random Wikipedia article |
@@ -552,7 +552,7 @@ Unknown tool names and tags that are never closed are **left as text**, not exec
 </details>
 
 <details>
-<summary><b>Fun & randomness</b> · 26 tools</summary>
+<summary><b>Fun & randomness</b> · 25 tools</summary>
 
 | Tool | What it does |
 |---|---|
@@ -580,8 +580,23 @@ Unknown tool names and tags that are never closed are **left as text**, not exec
 | `riddle` | Ask a riddle, or reveal the answer to the last one |
 | `would_you_rather` | A random would-you-rather question |
 | `story_starter` | A creative writing prompt |
-| `transpose_chords` | Transpose a chord progression by a number of semitones |
 | `gpa_calculator` | GPA from letter grades and optional credits |
+
+</details>
+
+<details>
+<summary><b>Music</b> · 6 tools</summary>
+
+| Tool | What it does |
+|---|---|
+| `play_music` | Play a song, artist or genre on the active speaker (ESP32 stream or PC browser) |
+| `music_search` | Find songs, albums or artists |
+| `music_lyrics` | The first lines of a song's lyrics |
+| `music_charts` | The most-played songs in a country right now |
+| `music_artist` | Facts about an artist or band |
+| `transpose_chords` | Transpose a chord progression by a number of semitones |
+
+`play_music` resolves the best YouTube match and hands the job to the host. `Final/main.py` opens the video in the PC browser; [`ESP/on-pc/server.py`](../ESP/on-pc/server.py) downloads the audio with `yt-dlp`, resamples it with PyAV and streams it to the ESP32 in the same WAV reply as the spoken confirmation. Downloads are cached in `music_cache/`, so a repeated request starts immediately. The host selects the output with `set_audio_target("pc" | "esp32")`; the bridge calls it at import time.
 
 </details>
 
@@ -645,7 +660,7 @@ The `automatization` spelling is the one used by the code and tags. Removal matc
 
 Any registered tool can be written as a block. That flexibility is best used for read-only information tools. Timers, the stopwatch, random one-shots and tools that change personal data are poor fits — they depend on the moment or on a live user.
 
-Read-only tools fit well too: `what_to_wear`, `clock_change`, `long_weekends`, `ssl_expiry`, `next_launch`, `weight_trend`, `sky_tonight`, `meteor_shower`, `aurora_forecast`, `air_quality_forecast`, `trending_searches`, `golden_hour`, `weekly_review`, `snow_report`, `frost_risk`, `plant_water`, `laundry_drying` and `stargazing_conditions`. For example, `<new_automatization; time="on weekdays at 7:30 AM"; actions="what_to_wear=\"Prague\""/>` tells you what to put on every morning.
+Read-only tools fit well too: `what_to_wear`, `clock_change`, `long_weekends`, `ssl_expiry`, `next_launch`, `weight_trend`, `sky_tonight`, `meteor_shower`, `aurora_forecast`, `air_quality_forecast`, `trending_searches`, `golden_hour`, `weekly_review`, `snow_report`, `frost_risk`, `plant_water`, `laundry_drying`, `stargazing_conditions` and `music_charts`. For example, `<new_automatization; time="on weekdays at 7:30 AM"; actions="what_to_wear=\"Prague\""/>` tells you what to put on every morning.
 
 `set_volume` is a deliberate exception: "every night at 10 PM turn the volume down" is a legitimate automation.
 
@@ -743,8 +758,9 @@ Nothing important lives only in RAM. These JSON files sit next to the code at th
 | `timers.json` | [`tools.py`](tools.py) | Active timers, reminders, alarms and stopwatch |
 | `device_state.json` | [`tools.py`](tools.py) | Speaker volume |
 | `user_data.json` | [`tools.py`](tools.py) | Home location, notes, lists, calendar, habits, expenses, birthdays, weight log and journal |
+| `music_cache/` | [`music.py`](music.py) | Downloaded YouTube audio, reused by later `play_music` requests |
 
-All of them use a temp-file-plus-replace write, guarded by locks where two threads can touch the same file. They are ignored by git. Delete a file while the app is stopped to reset that store; use `reset_memory()` for the live conversation.
+The JSON stores use a temp-file-plus-replace write, guarded by locks where two threads can touch the same file. The music cache is plain files managed by `yt-dlp`. All of them are ignored by git. Delete a file while the app is stopped to reset that store; use `reset_memory()` for the live conversation.
 
 ---
 
@@ -775,6 +791,9 @@ text, keep_listening = split_continue(reply)
 | `call_tool(name, arguments)` | `str` | Calls one tool by name; accepts a dict, JSON, or a single value |
 | `timer_loop(stop_event=None, handler=None, interval=1.0)` | `None` | Fires due timers and reminders |
 | `fire_due(now=None)` | `list` | Non-blocking check for due timers |
+| `set_audio_target("pc" \| "esp32")` | `None` | Selects where `play_music` sends the request |
+| `take_music_request()` | `MusicJob \| None` | The queued music job a host should play (ESP bridge) |
+| `clear_music_requests()` | `None` | Drops stale jobs before a new turn |
 
 ### Automations
 

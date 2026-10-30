@@ -20,6 +20,7 @@ conversation_log.txt
 output_custom_voice.wav
 esp_last_recording.wav
 esp_recordings/
+music_cache/
 
 
 # Release artifacts

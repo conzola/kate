@@ -2,7 +2,7 @@
   ESP32 voice assistant: "Hey Kate" wake word -> record -> server -> audio reply
 
   Mic:      MAX4466 analog out -> GPIO32 (ADC1_CHANNEL_4)
-  Speaker:  MAX98357A (optional, set HAVE_SPEAKER 1 once it is wired)
+  Speaker:  MAX98357A (enabled below; set HAVE_SPEAKER 0 if it is not wired)
               BCLK -> GPIO26, LRC -> GPIO25, DIN -> GPIO22, VIN -> 5V, GND -> GND
   LED:      GPIO2 by default (set LED_ACTIVE_LOW 1 if yours lights on LOW)
 
@@ -39,6 +39,8 @@
 #include <BLE2902.h>
 #include <driver/i2s.h>
 #include <driver/adc.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 // ---- TensorFlow Lite Micro (adjust these include paths to match your library) ----
 #include <TensorFlowLite.h>   // library main header first (use <TensorFlowLite.h> for the pschatzmann library)
@@ -58,13 +60,13 @@ const char*    WIFI_PASS   = "";                  // <- change to your Wi-Fi pas
 const char*    SERVER_HOST = "";                  // <- change to your server's IP
 const uint16_t SERVER_PORT = 8000;
 const char*    SERVER_PATH = "/talk";
-#define HAVE_SPEAKER 0                          // set to 1 when the MAX98357A is wired
+#define HAVE_SPEAKER 1                          // MAX98357A on the pins above; set to 0 if it is not wired
 
 // BLE companion (same service as ESP/on-esp-ble). Set to 0 to save RAM.
 #define ENABLE_BLE 1
 
 #define DEVICE_NAME "Kate"
-#define KATE_FIRMWARE "1.1.0"
+#define KATE_FIRMWARE "1.2.0"
 #define LED_PIN 2
 #define LED_ACTIVE_LOW 0
 #define BLE_STATUS_INTERVAL_MS 1000UL
@@ -77,8 +79,10 @@ static const char *BLE_COMMAND_UUID = "4b617465-0002-1000-8000-00805f9b34fb";
 // Wake word detection. Check these against the .json that came with hey_kate.tflite
 // (probability_cutoff and sliding_window_size). These are common defaults.
 const float WAKE_CUTOFF        = 0.97f;
+const float WAKE_CUTOFF_MUSIC  = 0.99f;          // stricter while music plays, so the speaker does not trigger it
 const int   WAKE_WINDOW        = 5;             // number of inferences averaged
 const int   WAKE_COOLDOWN_MS   = 1500;
+static float wakeCutoff = WAKE_CUTOFF;           // changed temporarily during music playback
 
 // Recording after the wake word
 const int   NO_SPEECH_MS       = 4000;          // give up if you never speak
@@ -168,6 +172,12 @@ void playChunk(int16_t* s, size_t n) {
 #if HAVE_SPEAKER
   size_t written = 0;
   i2s_write(I2S_NUM_1, s, n * 2, &written, portMAX_DELAY);
+#endif
+}
+
+void stopSpeakerAudio() {
+#if HAVE_SPEAKER
+  i2s_zero_dma_buffer(I2S_NUM_1);                 // drop the rest of an interrupted song from the DMA buffers
 #endif
 }
 
@@ -411,7 +421,7 @@ bool feedWakeWord(const int16_t* s, size_t n) {
     if (probFilled == WAKE_WINDOW) {
       int sum = 0;
       for (int i = 0; i < WAKE_WINDOW; i++) sum += probWin[i];
-      if ((float)sum / WAKE_WINDOW >= WAKE_CUTOFF * 255.0f) detected = true;
+      if ((float)sum / WAKE_WINDOW >= wakeCutoff * 255.0f) detected = true;
     }
   }
   return detected;
@@ -424,6 +434,60 @@ void resetWakeWord() {
   probFilled = 0;
   lastProb = 0;
   memset(probWin, 0, sizeof(probWin));
+}
+
+// ---------- music: keep listening while the speaker is busy ----------
+// A music reply can run for minutes. The main loop is blocked reading the WAV,
+// so a small task on the other core keeps feeding the wake-word model. When it
+// hears "Hey Kate" the main loop closes the stream, the music stops, and the
+// device immediately records the next command.
+static volatile bool musicListenActive = false;
+static volatile bool musicListenRunning = false;
+static volatile bool musicListenStop = false;
+static volatile bool musicWakeHit = false;
+static volatile bool bleMusicStopRequested = false;
+static bool musicStopped = false;          // the reply ended because the user said "Hey Kate"
+
+void musicListenTask(void* arg) {
+  (void)arg;
+  musicListenRunning = true;
+  // The first ~3 s are Kate's own confirmation ("Playing ..."); do not listen to her.
+  for (int i = 0; i < 300 && musicListenActive && !musicListenStop; i++) readChunk();
+  resetWakeWord();
+  while (musicListenActive && !musicListenStop) {
+    readChunk();
+    if (feedWakeWord(pcm, CHUNK)) {
+      musicWakeHit = true;
+      break;
+    }
+  }
+  musicListenRunning = false;
+  vTaskDelete(NULL);
+}
+
+void startMusicListen() {
+  musicWakeHit = false;
+  musicListenStop = false;
+  musicListenRunning = false;
+  musicListenActive = true;
+  wakeCutoff = WAKE_CUTOFF_MUSIC;
+  resetWakeWord();
+  BaseType_t ok = xTaskCreatePinnedToCore(
+      musicListenTask, "music-listen", 8192, NULL, 1, NULL, 0);
+  if (ok != pdPASS) {
+    musicListenActive = false;
+    wakeCutoff = WAKE_CUTOFF;
+    Serial.println("Could not start the music wake-word listener");
+  }
+}
+
+void stopMusicListen() {
+  musicListenStop = true;
+  musicListenActive = false;
+  unsigned long t0 = millis();
+  while (musicListenRunning && millis() - t0 < 1500) delay(1);
+  wakeCutoff = WAKE_CUTOFF;
+  resetWakeWord();
 }
 
 // ---------- HTTP: chunked upload, streamed WAV reply ----------
@@ -469,13 +533,16 @@ int readByteTimeout(unsigned long timeoutMs) {
   return cur->read();
 }
 
-// up to `want` bytes (at least 1), or -1 on timeout / closed connection
+// up to `want` bytes (at least 1). Returns -1 when the connection is gone and
+// -2 when the timeout passed but the connection is still open (music playback
+// uses that to service the wake word instead of treating a pause as the end).
 int readSome(uint8_t* buf, int want, unsigned long timeoutMs) {
   unsigned long t0 = millis();
   while (true) {
     int avail = cur->available();
     if (avail > 0) return cur->read(buf, avail < want ? avail : want);
-    if (!cur->connected() || millis() - t0 > timeoutMs) return -1;
+    if (!cur->connected()) return -1;
+    if (millis() - t0 > timeoutMs) return -2;
     delay(1);
   }
 }
@@ -486,10 +553,12 @@ static bool hdrChunked = false;
 static long hdrContentLength = -1;     // -1 = unknown (read until the server closes)
 static bool hdrKeepGoing = false;      // X-Continue: 1 -> Kate asked a question, keep listening
 static int  hdrVolume = -1;            // X-Volume: 0..100 -> the volume the user asked for (-1 = not sent)
+static bool hdrMusic = false;          // X-Music: 1 -> keep the wake word running while this plays
 static String hdrLatency = "";         // X-Latency: ASR / LLM / first audio / total, measured on the PC
 
 bool readHeaders() {
   hdrStatus = 0; hdrChunked = false; hdrContentLength = -1; hdrKeepGoing = false; hdrVolume = -1;
+  hdrMusic = false;
   hdrLatency = "";
   bool first = true;
   while (true) {
@@ -512,15 +581,18 @@ bool readHeaders() {
     else if (line.startsWith("content-length:")) hdrContentLength = line.substring(15).toInt();
     else if (line.startsWith("x-continue:")) hdrKeepGoing = line.indexOf('1') >= 0;
     else if (line.startsWith("x-volume:")) hdrVolume = constrain((int)line.substring(9).toInt(), 0, 100);
+    else if (line.startsWith("x-music:")) hdrMusic = line.indexOf('1') >= 0;
     else if (line.startsWith("x-latency:")) { hdrLatency = raw.substring(10); hdrLatency.trim(); }
   }
 }
 
-// Body reader that hides HTTP chunked encoding. Returns bytes read, 0 at the end, -1 on error.
+// Body reader that hides HTTP chunked encoding. Returns bytes read, 0 at the end,
+// -1 on error, and -2 when no data arrived before timeoutMs (the connection is
+// still open; music playback uses this to keep checking the wake word).
 static bool bodyChunked = false, bodyDone = false;
 static long chunkLeft = 0, contentLeft = -1;
 
-int bodyRead(uint8_t* buf, int want) {
+int bodyRead(uint8_t* buf, int want, unsigned long timeoutMs = 10000) {
   if (bodyDone) return 0;
   if (bodyChunked) {
     while (chunkLeft == 0) {                           // read the next chunk size line
@@ -536,13 +608,15 @@ int bodyRead(uint8_t* buf, int want) {
       chunkLeft = strtol(line, NULL, 16);
       if (chunkLeft == 0) { bodyDone = true; return 0; }
     }
-    int n = readSome(buf, (want < chunkLeft) ? want : (int)chunkLeft, 10000);
+    int n = readSome(buf, (want < chunkLeft) ? want : (int)chunkLeft, timeoutMs);
+    if (n == -2) return -2;
     if (n < 0) { bodyDone = true; return -1; }
     chunkLeft -= n;
     return n;
   }
   if (contentLeft == 0) { bodyDone = true; return 0; }
-  int n = readSome(buf, (contentLeft > 0 && contentLeft < want) ? (int)contentLeft : want, 10000);
+  int n = readSome(buf, (contentLeft > 0 && contentLeft < want) ? (int)contentLeft : want, timeoutMs);
+  if (n == -2) return -2;
   if (n < 0) { bodyDone = true; return 0; }            // server closed = end of body
   if (contentLeft > 0) contentLeft -= n;
   return n;
@@ -553,6 +627,8 @@ int bodyRead(uint8_t* buf, int want) {
 // measureLatency: print how long the reply took (true for a real prompt, false for announcements).
 bool receiveAndPlayReply(bool measureLatency) {
   unsigned long t_start = millis();
+  musicStopped = false;
+  bleMusicStopRequested = false;
   if (!readHeaders()) {
     Serial.println("No reply from server");
     cur->stop();
@@ -578,13 +654,19 @@ bool receiveAndPlayReply(bool measureLatency) {
   int got = 0;
   while (got < 44) {
     int n = bodyRead(hdr + got, 44 - got);
-    if (n <= 0) break;
+    if (n <= 0) break;                                 // -2 = no header within 10 s: give up
     got += n;
   }
   if (got < 44) { cur->stop(); return hdrKeepGoing; }
   uint32_t rate = hdr[24] | (hdr[25] << 8) | (hdr[26] << 16) | ((uint32_t)hdr[27] << 24);
   if (rate < 8000 || rate > 48000) rate = 24000;
   setSpeakerRate(rate);
+
+  bool music = hdrMusic;
+  if (music) {
+    startMusicListen();
+    Serial.println(">> music playback (say Hey Kate to stop)");
+  }
 
   static uint8_t stage[1026] __attribute__((aligned(4)));   // aligned, so int16 access is safe
   playedSamples = 0;
@@ -593,16 +675,34 @@ bool receiveAndPlayReply(bool measureLatency) {
   while (true) {
     int off = haveOdd ? 1 : 0;
     if (haveOdd) stage[0] = odd;
-    int n = bodyRead(stage + off, 1024);
+    int n = bodyRead(stage + off, 1024, music ? 100 : 10000);
+    if (n == -2) {
+      if (!music) break;                                 // a 10 s gap in a normal reply means it is dead
+      if (musicWakeHit || bleMusicStopRequested) break;
+      continue;                                          // the server is still preparing the song
+    }
     if (n <= 0) break;
     int total = n + off;
     if (total & 1) { odd = stage[total - 1]; haveOdd = true; total--; } else haveOdd = false;
     if (total > 0) playChunk((int16_t*)stage, total / 2);
+    if (music && (musicWakeHit || bleMusicStopRequested)) break;
+  }
+  if (music) {
+    if (musicWakeHit || bleMusicStopRequested) stopSpeakerAudio();   // silence the buffered song right away
+    stopMusicListen();
+    if (musicWakeHit) {
+      musicStopped = true;
+      Serial.println(">> music stopped by the wake word");
+    } else if (bleMusicStopRequested) {
+      Serial.println(">> music stopped from BLE");
+    }
+    bleMusicStopRequested = false;
   }
   cur->stop();
-  Serial.printf("Reply: %.2f s of audio at %lu Hz%s%s\n",
+  Serial.printf("Reply: %.2f s of audio at %lu Hz%s%s%s\n",
                 playedSamples / (float)replyRate, (unsigned long)replyRate,
                 HAVE_SPEAKER ? "" : "  [no speaker, nothing played]",
+                music ? "  [music]" : "",
                 hdrKeepGoing ? "  [continue]" : "");
   return hdrKeepGoing;
 }
@@ -782,6 +882,13 @@ class KateBleCommandCallbacks : public BLECharacteristicCallbacks {
 
     if (value.indexOf("identify") >= 0) {
       bleIdentifyRequested = true;
+      return;
+    }
+
+    if (value.indexOf("\"cmd\":\"music\"") >= 0) {
+      if (value.indexOf("stop") >= 0 || value.indexOf("pause") >= 0) {
+        bleMusicStopRequested = true;               // checked by the music playback loop
+      }
       return;
     }
 
@@ -1037,7 +1144,12 @@ void loop() {
       state = LISTENING;
       afterPlayback();
       cooldownUntil = millis() + WAKE_COOLDOWN_MS;
-      if (keepGoing) {                                // Kate asked something: no wake word needed
+      if (musicStopped) {                             // "Hey Kate" during music: record the next command now
+        musicStopped = false;
+        delay(100);
+        Serial.println(">> music stopped, listening for a command");
+        if (beginRecording(millis())) cooldownUntil = 0;
+      } else if (keepGoing) {                         // Kate asked something: no wake word needed
         delay(250);
         Serial.println(">> continuing the conversation, listening");
         if (beginRecording(millis())) cooldownUntil = 0;

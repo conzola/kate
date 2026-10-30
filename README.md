@@ -15,7 +15,7 @@ Wake word → speech in → local brain → speech out.
 ![TTS](https://img.shields.io/badge/TTS-Kokoro--82M-EC4899)
 ![LM Studio](https://img.shields.io/badge/LLM-LM%20Studio-6E56CF)
 ![ESP32](https://img.shields.io/badge/ESP32-thin%20client-E7352C)
-![Tools](https://img.shields.io/badge/tools-300-16A34A)
+![Tools](https://img.shields.io/badge/tools-304-16A34A)
 ![License](https://img.shields.io/badge/license-MIT-0EA5E9)
 
 </div>
@@ -24,7 +24,7 @@ Wake word → speech in → local brain → speech out.
 >
 > [`Final/main.py`](Final/main.py) runs Kate on a PC with a microphone and speakers. [`ESP/on-pc/server.py`](ESP/on-pc/server.py) puts the same ASR → LLM → TTS pipeline behind a small FastAPI bridge for the ESP32. The device runs the wake word, captures audio and plays the reply; the thinking stays on the PC.
 
-This is the repository around [the LLM layer](LLM/README.md): a wake-word assistant that listens locally, thinks locally, speaks locally, and reaches the internet only when a tool needs a live fact. Work in progress — **300 of 500 planned tools** are in place.
+This is the repository around [the LLM layer](LLM/README.md): a wake-word assistant that listens locally, thinks locally, speaks locally, and reaches the internet only when a tool needs a live fact. Work in progress — **304 of 500 planned tools** are in place.
 
 ---
 
@@ -49,7 +49,7 @@ This is the repository around [the LLM layer](LLM/README.md): a wake-word assist
 | **ASR** | Qwen3-ASR `Qwen3-ASR-0.6B`, 16 kHz mono |
 | **LLM** | Any OpenAI-compatible server. Default: [LM Studio](https://lmstudio.ai/) + `qwen3.5-4b` |
 | **TTS** | Kokoro-82M, voice `af_heart`, 24 kHz mono |
-| **Tools** | **300** speech-ready Python functions with inline tags — [catalog](LLM/README.md#the-tool-catalog) |
+| **Tools** | **304** speech-ready Python functions with inline tags — [catalog](LLM/README.md#the-tool-catalog) |
 | **Memory** | Last 12 messages (6 exchanges); reset after 10 minutes idle |
 | **Latency** | ~1 s on an RTX 4060; ~0.8 s on ESP32; best runs around 0.65 s |
 | **Hardware** | 8 GB VRAM recommended; more for larger LLMs |
@@ -60,14 +60,15 @@ This is the repository around [the LLM layer](LLM/README.md): a wake-word assist
 | File | Responsibility |
 |---|---|
 | [`Final/main.py`](Final/main.py) | PC host: wake word, recording, barge-in, streaming playback, automation scheduler |
-| [`ESP/on-pc/server.py`](ESP/on-pc/server.py) | FastAPI bridge: streamed WAV replies, long-poll announcements, timers, volume headers |
-| [`ESP/on-esp/voice_assistant.ino`](ESP/on-esp/voice_assistant.ino) | ESP32 sketch: wake word, mic capture, HTTP upload, audio playback and the BLE companion service |
+| [`ESP/on-pc/server.py`](ESP/on-pc/server.py) | FastAPI bridge: streamed WAV replies, long-poll announcements, timers, volume headers, music streaming |
+| [`ESP/on-esp/voice_assistant.ino`](ESP/on-esp/voice_assistant.ino) | ESP32 sketch: wake word, mic capture, HTTP upload, audio/music playback and the BLE companion service |
 | [`android/`](android/README.md) | Android companion app: BLE scan/connect, live telemetry, controls |
 | [`ASR/main.py`](ASR/main.py) | Qwen3-ASR model, transcription and startup warmup |
 | [`ASR/record.py`](ASR/record.py) | Microphone capture, noise calibration, end-of-speech detection, barge-in detector |
 | [`TTS/main.py`](TTS/main.py) | Kokoro-82M streaming synthesis, sentence splitting and text cleanup |
 | [`LLM/main.py`](LLM/main.py) | One conversation turn: prompt, LM Studio call, tag resolution, memory |
-| [`LLM/tools.py`](LLM/tools.py) | 300 tools, parser, timers and personal data |
+| [`LLM/tools.py`](LLM/tools.py) | 304 tools, parser, timers and personal data |
+| [`LLM/music.py`](LLM/music.py) | YouTube search, cached download and PyAV decoding for music playback |
 | [`LLM/automatization.py`](LLM/automatization.py) | Recurring workflows, triggers and the scheduler |
 | [`Hey_Kate/listen_kate.py`](Hey_Kate/listen_kate.py) | Desktop "Hey Kate" wake word using the same model as the ESP32 |
 
@@ -77,6 +78,7 @@ This is the repository around [the LLM layer](LLM/README.md): a wake-word assist
 - **The PC does the thinking; the ESP32 stays thin.** The sketch runs only the wake word, audio capture and playback. The heavy models live on the PC, so a cheap microcontroller gets the same brain as the desktop app.
 - **Barge-in is part of the host, not the model.** A separate microphone watcher cuts playback the moment you talk over Kate, with a short deaf window so she cannot interrupt herself.
 - **The wake word is the same everywhere.** `hey_kate.tflite` runs under TensorFlow Lite Micro on the device and through `pymicro-wakeword` on the PC, so detections behave the same on both paths.
+- **Music without an API key.** `play_music` resolves the best YouTube match for a song or artist; the ESP32 bridge downloads it with `yt-dlp`, resamples it with PyAV and streams it to the device in the same WAV reply as the spoken confirmation. Search, charts and lyrics use keyless public services, and the PC host still opens the video in the browser.
 - **Local by default.** Speech recognition, reasoning and speech synthesis never leave your machine. Only tool arguments — a city, a search term, a package name — go out, and only to the service that tool uses.
 
 ---
@@ -87,7 +89,7 @@ This is the repository around [the LLM layer](LLM/README.md): a wake-word assist
 flowchart LR
     W["Hey Kate<br/>wake word"] --> M["Microphone<br/>16 kHz mono"]
     M --> A["ASR<br/>Qwen3-ASR"]
-    A --> L["ask()<br/>LLM + 300 tools"]
+    A --> L["ask()<br/>LLM + 304 tools"]
     L --> T["TTS<br/>Kokoro-82M"]
     T --> S["Speaker / ESP32"]
     L -. "live facts" .-> X["Weather · news · home<br/>timers · calendar"]
@@ -162,7 +164,7 @@ Stay quiet for the ambient-noise calibration. Kate warms up speech recognition a
 ### 6. Run Kate on the ESP32
 
 1. Open [`ESP/on-esp/voice_assistant.ino`](ESP/on-esp/voice_assistant.ino) and set `WIFI_SSID`, `WIFI_PASS` and `SERVER_HOST` (the PC's LAN address).
-2. Set `HAVE_SPEAKER` to `1` once the MAX98357A is wired.
+2. `HAVE_SPEAKER` is already `1`; leave it there if the MAX98357A is wired, or set it to `0` if you have no amplifier.
 3. Flash the sketch. It needs the Arduino-ESP32 core **2.0.x**, a TensorFlow Lite Micro library with the microfrontend, and the **Huge APP (3MB No OTA/1MB SPIFFS)** partition scheme (Wi-Fi + BLE + TFLite does not fit the default 1.3 MB app slot).
 4. Start the bridge on the PC:
 
@@ -220,7 +222,7 @@ sequenceDiagram
    Qwen3-ASR runs at 16 kHz with beam search, no timestamps and no VAD filter. `get_speech_end_time()` records the moment the user stopped talking, which is the zero point for the latency line.
 
 4. **Think, with tools.**
-   `ask()` assembles the system prompt, the 300-tool catalog and the recent conversation. The model replies in plain text with inline tags such as `<get_weather; "Prague"/>`; Python replaces those tags before anything is spoken. Live-data questions that produce no tag get one quiet retry.
+   `ask()` assembles the system prompt, the 304-tool catalog and the recent conversation. The model replies in plain text with inline tags such as `<get_weather; "Prague"/>`; Python replaces those tags before anything is spoken. Live-data questions that produce no tag get one quiet retry.
 
 5. **Speak while the model is still writing.**
    `on_sentence` hands complete, safe sentences to Kokoro as they arrive. Chunks of up to 30 words are synthesized in the background, and the first chunk is deliberately kept short so playback starts sooner. The full reply is also written to `output_custom_voice.wav`.
@@ -244,10 +246,11 @@ The device is a thin client, but not a dumb one:
 - The wake word runs on the ESP32. Only after a detection does it start streaming 16 kHz 16-bit mono PCM to `POST /talk`.
 - The upload connection is opened **before** the wake word fires, so recording can begin without waiting for a TCP handshake.
 - The server transcribes, thinks and synthesizes, then answers with a WAV stream at Kokoro's 24 kHz rate. The ESP plays it while it is still arriving.
-- Reply headers carry `X-Continue`, `X-Volume` and `X-Latency`. If `X-Continue` is `1`, the ESP listens again without requiring the wake word.
+- Reply headers carry `X-Continue`, `X-Volume`, `X-Latency` and, for music, `X-Music`. If `X-Continue` is `1`, the ESP listens again without requiring the wake word.
 - A second connection is held open on `GET /announce`. Timers, reminders and scheduled workflows are pushed through it, with a chime first where appropriate. If nothing happens, the server returns `204` after the requested wait as a heartbeat, and the device reconnects.
+- A music request is streamed as one WAV reply: a short spoken confirmation, a little silence while the download finishes, then the song. `X-Music: 1` tells the sketch to keep a wake-word listener alive during playback, so saying **"Hey Kate"** stops the music and opens the microphone for the next command. Downloads are cached in `music_cache/`, so the second request starts immediately.
 
-There is no barge-in on the ESP32 path: the sketch blocks while it plays the reply. The PC host can watch the microphone while its output stream is running.
+There is no barge-in for ordinary replies on the ESP32 path: the sketch blocks while it plays them. Music is the exception, because a song is long enough to need an escape hatch. The PC host can watch the microphone while its output stream is running.
 
 ### Command phrases
 
@@ -282,6 +285,7 @@ The ESP bridge also routes bulk automation removal through `quick_command()`, so
 |---|---|
 | `X-Continue: 1` | Kate asked a question; listen again without the wake word |
 | `X-Volume: 0..100` | Speaker volume the user asked for; applied before playback |
+| `X-Music: 1` | This reply contains music; keep the wake word running so "Hey Kate" can stop it |
 | `X-Latency: …` | The same ASR / LLM / first-audio / total line printed on the PC, shown in the ESP32 Serial Monitor |
 
 The first TTS chunk is synthesized **before** the response headers are sent. That way the response starts with audio that is ready and the complete latency line can travel with it. `X-Volume` and `X-Continue` are sent on every reply, with or without audio.
@@ -294,6 +298,17 @@ The first TTS chunk is synthesized **before** the response headers are sent. Tha
 - `timer_loop()` fires timers, reminders and alarms and rings the chime first.
 
 The chime is generated locally — a soft two-tone ding-dong repeated three times — and prepended to the spoken announcement. Set `CHIME_REPEATS = 0` in the server if you want silence first.
+
+### Music
+
+`play_music` is still an ordinary tool, so "Hey Kate, play Bohemian Rhapsody" goes through the same ASR → LLM → tool path as every other request. The difference is what the bridge does with the result:
+
+1. The tool resolves the best YouTube match (about a second) and starts a background download with `yt-dlp`.
+2. The server speaks a short confirmation while the download finishes, sending silence rather than closing the connection.
+3. PyAV decodes and resamples the file to 24 kHz mono 16-bit PCM, the exact format the sketch already plays.
+4. The confirmation and the song are one streamed WAV reply with `X-Music: 1`. The ESP32's wake-word task keeps running, so "Hey Kate" stops the music and immediately opens the microphone for the next command.
+
+The first request for a song waits for the download (usually a few seconds). The file is cached by YouTube id in `music_cache/`, so later requests start right away. Music is excluded from automations; it is a live request, not a scheduled action.
 
 ### Diagnostics
 
@@ -406,9 +421,10 @@ The tools add their own variables — Home Assistant (`HA_URL`, `HA_TOKEN`), Wak
 | `WIFI_SSID`, `WIFI_PASS` | empty | Your Wi-Fi network |
 | `SERVER_HOST` | empty | The PC's LAN address |
 | `SERVER_PORT` | `8000` | Match the bridge |
-| `HAVE_SPEAKER` | `0` | `1` once the MAX98357A is wired |
+| `HAVE_SPEAKER` | `1` | Set to `0` only if the MAX98357A is not wired |
 | `MIC_GAIN` | `36.0` | Raise for a quiet mic, lower if distorted |
 | `WAKE_CUTOFF` | `0.97` | Match `probability_cutoff` in `hey_kate.json` |
+| `WAKE_CUTOFF_MUSIC` | `0.99` | Stricter cutoff while music plays, so the speaker does not stop itself |
 | `WAKE_WINDOW` | `5` | Match `sliding_window_size` in `hey_kate.json` |
 | `SERVER_CHECK_MS` | `300000` | How often the announcement poll heartbeats |
 | `RETRY_MS` | `30000` | How long to wait before retrying a missing server |
@@ -455,6 +471,7 @@ Nothing important lives only in RAM. These files sit at the repository root and 
 | `output_custom_voice.wav` | PC host | The last reply, as played |
 | `esp_last_recording.wav` | ESP bridge | Last normalized ASR input, when debugging is on |
 | `esp_recordings/` | ESP bridge | Saved prompts, when `KATE_SAVE_RECORDINGS=1` |
+| `music_cache/` | ESP bridge | Downloaded YouTube audio, reused by later `play_music` requests |
 
 The JSON stores use a temp-file-plus-replace write, with locks around files that two threads can touch. The log is append-only. Delete a store while the app is stopped to reset it; use `reset_memory()` to clear the live conversation.
 
@@ -575,8 +592,11 @@ Any host only needs the public functions above. The ESP bridge is a good templat
 | Timers never fire | `timer_loop()` is not running | Run `ESP/on-pc/server.py` (it starts the loop); the PC-only host starts only `scheduler_loop()` |
 | Automations never fire | `scheduler_loop()` is not running | Run `Final/main.py` or `ESP/on-pc/server.py` |
 | ESP32 cannot connect | Wrong `SERVER_HOST`, firewall, or different network | Set the PC's LAN IP, allow Python on private networks, check port `8000` |
-| ESP32 has no audio | `HAVE_SPEAKER` still `0`, or the amp is not wired | Set `HAVE_SPEAKER` to `1`, check BCLK/LRC/DIN and 5 V power |
+| ESP32 has no audio | `HAVE_SPEAKER` is `0`, or the amp is not wired | Set `HAVE_SPEAKER` to `1`, check BCLK/LRC/DIN and 5 V power |
 | ESP32 audio is quiet | Software volume too low | Say "louder" or set `volume` in the sketch; the server owns the value |
+| Music says it could not load | `yt-dlp`/`av` missing, or YouTube changed its page | Run `pip install -r requirements.txt`; update `yt-dlp` if it still fails |
+| Music starts slowly the first time | The song is being downloaded and cached | Later requests for the same song start from `music_cache/` immediately |
+| Music stops by itself | The speaker is triggering the wake word | Lower the volume or raise `WAKE_CUTOFF_MUSIC` in the sketch |
 | `/last.wav` returns 404 | No prompt has been saved | Set `KATE_SAVE_RECORDINGS=1` and talk to the device once |
 | A schedule fires late | Scheduling is checked every 15 seconds | Normal; timers poll every second |
 | Old conversation keeps coming back | Memory expires after 10 minutes, not immediately | Say "forget everything" or call `reset_memory()` |
@@ -586,7 +606,7 @@ Any host only needs the public functions above. The ESP bridge is a good templat
 
 ## Related
 
-- [LLM README](LLM/README.md) — the brain: tag protocol, 300-tool catalog, automations, memory and configuration
+- [LLM README](LLM/README.md) — the brain: tag protocol, 304-tool catalog, automations, memory and configuration
 - [PC host](Final/main.py) — wake word, streaming speech and barge-in
 - [ESP32 bridge](ESP/on-pc/server.py) — FastAPI server for the device
 - [ESP32 sketch](ESP/on-esp/voice_assistant.ino) — wake word, microphone and playback firmware

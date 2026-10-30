@@ -13,6 +13,7 @@ import math
 import mimetypes
 import operator
 import os
+import queue
 import random
 import re
 import secrets
@@ -10890,6 +10891,226 @@ def transpose_chords(progression: str = "", semitones: str = "2") -> str:
     return _CHORD_RE.sub(replace, text)
 
 
+# ---- music playback and discovery ------------------------------------------
+_ITUNES_SEARCH = "https://itunes.apple.com/search"
+_MUSIC_ENTITY = {"song": "song", "album": "album", "artist": "musicArtist"}
+
+
+def _music_kind(kind: str = "song") -> str:
+    low = (kind or "song").strip().lower()
+    if low.startswith(("album", "record", "lp", "ep")):
+        return "album"
+    if low.startswith(("artist", "band", "singer", "musician")):
+        return "artist"
+    return "song"
+
+
+def _music_results(query: str, entity: str, count: int) -> list:
+    """iTunes search results, or an empty list when the service is unreachable."""
+    data = _get(_ITUNES_SEARCH, {"term": query, "entity": entity, "limit": count})
+    if not isinstance(data, dict):
+        return []
+    return [item for item in (data.get("results") or []) if isinstance(item, dict)]
+
+
+def _music_title(raw: str) -> str:
+    """Decode a title taken from YouTube's JSON without trusting it."""
+    try:
+        return json.loads(f'"{raw}"')
+    except (TypeError, ValueError):
+        return _html.unescape(raw)
+
+
+# The host chooses where "play music" comes out. The PC host opens the browser;
+# the ESP32 bridge sets this to "esp32" and takes the queued job itself.
+_AUDIO_TARGET = "pc"
+_MUSIC_REQUESTS: "queue.Queue" = queue.Queue()
+
+
+def set_audio_target(target: str) -> None:
+    """Tell the tools whether the active host is the PC or the ESP32 speaker."""
+    global _AUDIO_TARGET
+    _AUDIO_TARGET = "esp32" if str(target or "").strip().lower() in {
+        "esp32", "esp", "device", "speaker",
+    } else "pc"
+
+
+def take_music_request():
+    """The next queued music job, or None. The ESP bridge calls this after a turn."""
+    try:
+        return _MUSIC_REQUESTS.get_nowait()
+    except queue.Empty:
+        return None
+
+
+def clear_music_requests() -> None:
+    """Drop stale jobs before a new turn (a failed turn must not play old music)."""
+    while True:
+        try:
+            _MUSIC_REQUESTS.get_nowait()
+        except queue.Empty:
+            return
+
+
+def play_music(query: str = "") -> str:
+    """Play the best YouTube match for a song, artist or genre."""
+    query = " ".join((query or "").split())
+    if not query:
+        return "Tell me what song, artist or genre to play"
+    if _AUDIO_TARGET == "esp32":
+        try:
+            from .music import MusicError, MusicJob, available, display_title, search_music
+        except ImportError:  # run directly: python LLM/tools.py
+            from music import MusicError, MusicJob, available, display_title, search_music
+        ok, reason = available()
+        if not ok:
+            return reason
+        try:
+            request = search_music(query)
+            _MUSIC_REQUESTS.put(MusicJob(request).start())
+        except MusicError as exc:
+            return str(exc)
+        return display_title(request.title)
+    search = "https://www.youtube.com/results"
+    try:
+        response = _req("GET", search, params={"search_query": query}, headers=_BROWSER, timeout=10)
+    except requests.RequestException:
+        response = None
+    video_id, title = "", ""
+    if response is not None and response.status_code == 200:
+        page = response.text
+        match = re.search(r'"videoRenderer":\{"videoId":"([\w-]{11})"', page)
+        if match:
+            video_id = match.group(1)
+            block = page[match.start():match.start() + 3000]
+            found = re.search(r'"title":\{"runs":\[\{"text":"((?:\\.|[^"\\])*)"', block)
+            if found:
+                title = _music_title(found.group(1))
+    if video_id:
+        try:
+            opened = webbrowser.open(f"https://www.youtube.com/watch?v={video_id}")
+        except webbrowser.Error:
+            opened = False
+        if opened:
+            return f"Playing {title}" if title else f"Playing {query}"
+        return f"I found {title or query} but could not open a browser"
+    try:
+        opened = webbrowser.open(f"{search}?search_query={quote(query)}")
+    except webbrowser.Error:
+        opened = False
+    return f"Opening YouTube search for {query}" if opened else "I could not open a browser"
+
+
+def music_search(query: str = "", kind: str = "song", count: str = "5") -> str:
+    """Find songs, albums or artists and describe the best matches."""
+    query = " ".join((query or "").split())
+    if not query:
+        return "Tell me what music to search for"
+    kind = _music_kind(kind)
+    try:
+        limit = int(min(8, max(1, _amount(count) or 5)))
+    except (TypeError, ValueError):
+        limit = 5
+    results = _music_results(query, _MUSIC_ENTITY[kind], limit)
+    lines = []
+    for item in results[:limit]:
+        if kind == "artist":
+            name = str(item.get("artistName") or "").strip()
+            genre = str(item.get("primaryGenreName") or "").strip()
+            if name:
+                lines.append(f"{name}, {genre}" if genre else name)
+            continue
+        name = str(item.get("trackName" if kind == "song" else "collectionName") or "").strip()
+        artist = str(item.get("artistName") or "").strip()
+        year = str(item.get("releaseDate") or "")[:4]
+        details = [f"by {artist}"] if artist else []
+        if kind == "song":
+            album = str(item.get("collectionName") or "").strip()
+            if album:
+                details.append(f"from {album}")
+        elif isinstance(item.get("trackCount"), int):
+            details.append(f"{_num(item['trackCount'])} tracks")
+        if year:
+            details.append(year)
+        if name:
+            lines.append(f"{name}, {', '.join(details)}" if details else name)
+    if not lines:
+        return f"I could not find any {kind}s matching {query}"
+    plural = {"song": "songs", "album": "albums", "artist": "artists"}[kind]
+    return f"Top {plural} for {query}: " + "; ".join(f"{i}) {line}" for i, line in enumerate(lines, 1))
+
+
+def music_lyrics(title: str = "", artist: str = "", lines: str = "8") -> str:
+    """The first lines of a song's lyrics."""
+    title = " ".join((title or "").split())
+    artist = " ".join((artist or "").split())
+    if not title:
+        return "Tell me which song"
+    try:
+        limit = int(min(20, max(1, _amount(lines) or 8)))
+    except (TypeError, ValueError):
+        limit = 8
+    results = _music_results(" ".join(x for x in (title, artist) if x), "song", 1)
+    found_title, found_artist = title, artist
+    if results:
+        found_title = str(results[0].get("trackName") or title).strip()
+        found_artist = str(results[0].get("artistName") or artist).strip()
+    if not found_artist:
+        match = re.match(r"(.+?)\s+by\s+(.+)", title, re.IGNORECASE)
+        if match:
+            found_title, found_artist = match.group(1).strip(), match.group(2).strip()
+    if not found_artist:
+        return f"I could not find the artist for {title}"
+    data = _get(f"https://api.lyrics.ovh/v1/{quote(found_artist, safe='')}/{quote(found_title, safe='')}")
+    text = data.get("lyrics") if isinstance(data, dict) else ""
+    if not isinstance(text, str) or not text.strip():
+        return f"I could not find the lyrics for {found_title} by {found_artist}"
+    clean = [line.strip() for line in text.replace("\r", "").split("\n") if line.strip()]
+    if not clean:
+        return f"I could not find the lyrics for {found_title} by {found_artist}"
+    snippet = ""
+    for line in clean[:limit]:
+        line = line.rstrip(".")
+        if snippet:
+            snippet += " " if snippet.endswith((".", "!", "?")) else ". "
+        snippet += line
+    return f"Lyrics for {found_title} by {found_artist}: {snippet}"
+
+
+def _music_chart_results(code: str, count: int) -> list:
+    data = _get(f"https://rss.applemarketingtools.com/api/v2/{code.lower()}/music/most-played/{count}/songs.json")
+    feed = (data or {}).get("feed") if isinstance(data, dict) else {}
+    return [item for item in ((feed or {}).get("results") or []) if isinstance(item, dict)]
+
+
+def music_charts(country: str = "", count: str = "5") -> str:
+    """The most-played songs in a country right now."""
+    country = " ".join((country or "").split())
+    country = re.sub(r"^(?:the|in)\s+", "", country, flags=re.IGNORECASE)
+    code = _country_code(country)
+    if not code:
+        return f"I could not find music charts for {country}"
+    try:
+        limit = int(min(10, max(1, _amount(count) or 5)))
+    except (TypeError, ValueError):
+        limit = 5
+    results = _music_chart_results(code, limit)
+    label = country.upper() if len(country) <= 3 and country.isalpha() else country.title()
+    if not results and code.upper() != "US":
+        results = _music_chart_results("US", limit)
+        label = "the US"
+    songs = []
+    for item in results[:limit]:
+        name = str(item.get("name") or "").strip()
+        artist = str(item.get("artistName") or "").strip()
+        if name:
+            songs.append(f"{name} by {artist}" if artist else name)
+    if not songs:
+        return "I could not read the music charts right now"
+    where = f" in {label}" if label else " in your country"
+    return f"Top songs{where}: " + "; ".join(f"{i}) {song}" for i, song in enumerate(songs, 1))
+
+
 _GRADE_POINTS = {
     "A+": 4.0, "A": 4.0, "A-": 3.7, "B+": 3.3, "B": 3.0, "B-": 2.7,
     "C+": 2.3, "C": 2.0, "C-": 1.7, "D+": 1.3, "D": 1.0, "D-": 0.7, "F": 0.0,
@@ -11413,6 +11634,28 @@ _MORE_SPECS7 = [
 ]
 _EXTRA_SPECS.extend(_MORE_SPECS7)
 
+# ---- specs for the music tools ---------------------------------------------
+_MORE_SPECS8 = [
+    _tool("play_music", "Play a song, artist or genre on the active speaker. Use for 'play Bohemian Rhapsody', "
+          "'put on some jazz', 'play music by Queen'.",
+          {"query": _text("What to play, e.g. 'Bohemian Rhapsody by Queen' or 'jazz'.")}, ["query"]),
+    _tool("music_search", "Find songs, albums or artists and say what matches. Use for 'find the song ...', "
+          "'what albums does Queen have', 'search for music by Dua Lipa'.",
+          {"query": _text("What to search for, e.g. 'Queen' or 'Bohemian Rhapsody'."),
+           "kind": _text("'song' normally. Also 'album' or 'artist'."),
+           "count": _text("How many matches, e.g. '5'. Up to eight.")}, ["query"]),
+    _tool("music_lyrics", "The first lines of a song's lyrics. Use for 'what are the lyrics to Bohemian Rhapsody', "
+          "'sing Wonderwall', 'lyrics for ...'.",
+          {"title": _text("The song, e.g. 'Bohemian Rhapsody'."),
+           "artist": _text("The artist, e.g. 'Queen'. Optional."),
+           "lines": _text("How many lines, e.g. '8'. Up to twenty.")}, ["title"]),
+    _tool("music_charts", "The most-played songs in a country right now. Use for 'top songs', "
+          "'what is number one', 'music charts in the UK'.",
+          {"country": _text("The country, e.g. 'UK'. Leave empty for the home country."),
+           "count": _text("How many songs, e.g. '5'. Up to ten.")}),
+]
+_EXTRA_SPECS.extend(_MORE_SPECS8)
+
 
 
 _DISABLED = {n.strip().lower() for n in _env("DISABLED_TOOLS").split(",") if n.strip()}
@@ -11559,6 +11802,15 @@ _NEW_FUNCS3 = {f.__name__: f for f in (
 
 _EXTRA_FUNCS.update(_NEW_FUNCS3)
 
+# ---- music tools -----------------------------------------------------------
+_NEW_FUNCS4 = {
+    "play_music": play_music,
+    "music_search": music_search,
+    "music_lyrics": music_lyrics,
+    "music_charts": music_charts,
+}
+_EXTRA_FUNCS.update(_NEW_FUNCS4)
+
 # Input-only, personal or side-effect tools are not automation blocks. The
 # read-only weather tools above stay schedulable for morning briefings.
 _NEW_EXCLUDED3 = {
@@ -11572,6 +11824,9 @@ _NEW_EXCLUDED3 = {
     "slugify", "anonymize_text", "extract_entities", "riddle", "would_you_rather",
     "story_starter", "transpose_chords", "gpa_calculator",
 }
+
+# Playback and lyric lookup need a live request; keep them out of the automation catalog.
+_NEW_EXCLUDED4 = {"play_music", "music_search", "music_lyrics"}
 
 _NEW_EXCLUDED2 = {
     "weather_on_date", "reddit_top", "arxiv_search", "stackoverflow_search", "github_user", "domain_info",
@@ -11638,6 +11893,7 @@ _EXTRA_AUTOMATION_EXCLUDED |= {
 _EXTRA_AUTOMATION_EXCLUDED |= _NEW_EXCLUDED
 _EXTRA_AUTOMATION_EXCLUDED |= _NEW_EXCLUDED2
 _EXTRA_AUTOMATION_EXCLUDED |= _NEW_EXCLUDED3
+_EXTRA_AUTOMATION_EXCLUDED |= _NEW_EXCLUDED4
 AUTOMATION_EXCLUDED |= _EXTRA_AUTOMATION_EXCLUDED
 
 
