@@ -3,6 +3,7 @@
 server.bat
 .ruff_cache/
 .vscode/
+Blender/
 
 # Python
 __pycache__/
@@ -21,6 +22,16 @@ output_custom_voice.wav
 esp_last_recording.wav
 esp_recordings/
 music_cache/
+
+# Tokenizer datasets / checkpoints / streams
+# Temporary
+tokenizer
+# Permanent
+tokenizer/data*/
+tokenizer/diag/
+*.kcd
+*.wav
+tokenizer/runs/*/snapshots/
 
 
 # Release artifacts

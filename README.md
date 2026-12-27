@@ -11,11 +11,11 @@ Wake word → speech in → local brain → speech out.
 </p>
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
-![ASR](https://img.shields.io/badge/ASR-Qwen3--ASR-0EA5E9)
+![ASR](https://img.shields.io/badge/ASR-Voxtral--Realtime-0EA5E9)
 ![TTS](https://img.shields.io/badge/TTS-Kokoro--82M-EC4899)
 ![LM Studio](https://img.shields.io/badge/LLM-LM%20Studio-6E56CF)
 ![ESP32](https://img.shields.io/badge/ESP32-thin%20client-E7352C)
-![Tools](https://img.shields.io/badge/tools-304-16A34A)
+![Tools](https://img.shields.io/badge/tools-shortlisted%20per%20request-16A34A)
 ![License](https://img.shields.io/badge/license-MIT-0EA5E9)
 
 </div>
@@ -24,7 +24,7 @@ Wake word → speech in → local brain → speech out.
 >
 > [`Final/main.py`](Final/main.py) runs Kate on a PC with a microphone and speakers. [`ESP/on-pc/server.py`](ESP/on-pc/server.py) puts the same ASR → LLM → TTS pipeline behind a small FastAPI bridge for the ESP32. The device runs the wake word, captures audio and plays the reply; the thinking stays on the PC.
 
-This is the repository around [the LLM layer](LLM/README.md): a wake-word assistant that listens locally, thinks locally, speaks locally, and reaches the internet only when a tool needs a live fact. Work in progress — **304 of 500 planned tools** are in place.
+This is the repository around [the LLM layer](LLM/README.md): a wake-word assistant that listens locally, thinks locally, speaks locally, and reaches the internet only when a tool needs a live fact. The tool catalog has 300+ functions spread across 12 areas, but the model only sees the handful relevant to each request, which keeps small local models fast and focused.
 
 ---
 
@@ -46,10 +46,10 @@ This is the repository around [the LLM layer](LLM/README.md): a wake-word assist
 |---|---|
 | **Entry points** | [`Final/main.py`](Final/main.py) · [`ESP/on-pc/server.py`](ESP/on-pc/server.py) |
 | **Wake word** | "Hey Kate" — microWakeWord; TFLite Micro on the ESP32, `pymicro-wakeword` on the PC |
-| **ASR** | Qwen3-ASR `Qwen3-ASR-0.6B`, 16 kHz mono |
+| **ASR** | Voxtral Mini 4B Realtime 2602 (4-bit quantized), 16 kHz mono, 960 ms streaming delay |
 | **LLM** | Any OpenAI-compatible server. Default: [LM Studio](https://lmstudio.ai/) + `qwen3.5-4b` |
 | **TTS** | Kokoro-82M, voice `af_heart`, 24 kHz mono |
-| **Tools** | **304** speech-ready Python functions with inline tags — [catalog](LLM/README.md#the-tool-catalog) |
+| **Tools** | 300+ speech-ready Python functions with inline tags, shortlisted per request — [catalog](LLM/README.md#the-tool-catalog) |
 | **Memory** | Last 12 messages (6 exchanges); reset after 10 minutes idle |
 | **Latency** | ~1 s on an RTX 4060; ~0.8 s on ESP32; best runs around 0.65 s |
 | **Hardware** | 8 GB VRAM recommended; more for larger LLMs |
@@ -63,11 +63,11 @@ This is the repository around [the LLM layer](LLM/README.md): a wake-word assist
 | [`ESP/on-pc/server.py`](ESP/on-pc/server.py) | FastAPI bridge: streamed WAV replies, long-poll announcements, timers, volume headers, music streaming |
 | [`ESP/on-esp/voice_assistant.ino`](ESP/on-esp/voice_assistant.ino) | ESP32 sketch: wake word, mic capture, HTTP upload, audio/music playback and the BLE companion service |
 | [`android/`](android/README.md) | Android companion app: BLE scan/connect, live telemetry, controls |
-| [`ASR/main.py`](ASR/main.py) | Qwen3-ASR model, transcription and startup warmup |
+| [`ASR/main.py`](ASR/main.py) | Voxtral Realtime model (4-bit), transcription and startup warmup |
 | [`ASR/record.py`](ASR/record.py) | Microphone capture, noise calibration, end-of-speech detection, barge-in detector |
 | [`TTS/main.py`](TTS/main.py) | Kokoro-82M streaming synthesis, sentence splitting and text cleanup |
 | [`LLM/main.py`](LLM/main.py) | One conversation turn: prompt, LM Studio call, tag resolution, memory |
-| [`LLM/tools.py`](LLM/tools.py) | 304 tools, parser, timers and personal data |
+| [`LLM/tools.py`](LLM/tools.py) | Tool catalog, per-request shortlist, tag parser, timers and personal data |
 | [`LLM/music.py`](LLM/music.py) | YouTube search, cached download and PyAV decoding for music playback |
 | [`LLM/automatization.py`](LLM/automatization.py) | Recurring workflows, triggers and the scheduler |
 | [`Hey_Kate/listen_kate.py`](Hey_Kate/listen_kate.py) | Desktop "Hey Kate" wake word using the same model as the ESP32 |
@@ -76,7 +76,7 @@ This is the repository around [the LLM layer](LLM/README.md): a wake-word assist
 
 - **Everything that can stream, streams.** The LLM emits sentences as they are generated, and Kokoro starts speaking the first short chunk while the rest is still being synthesized. Tempo, not just raw model speed, is what makes the assistant feel quick.
 - **The PC does the thinking; the ESP32 stays thin.** The sketch runs only the wake word, audio capture and playback. The heavy models live on the PC, so a cheap microcontroller gets the same brain as the desktop app.
-- **Barge-in is part of the host, not the model.** A separate microphone watcher cuts playback the moment you talk over Kate, with a short deaf window so she cannot interrupt herself.
+- **Barge-in is part of the host, not the model.** A separate microphone watcher listens only while Kate is actually speaking, learns her own echo during a short deaf window and subtracts it from the mic, so silence in the room cannot cut her off but real speech still does.
 - **The wake word is the same everywhere.** `hey_kate.tflite` runs under TensorFlow Lite Micro on the device and through `pymicro-wakeword` on the PC, so detections behave the same on both paths.
 - **Music without an API key.** `play_music` resolves the best YouTube match for a song or artist; the ESP32 bridge downloads it with `yt-dlp`, resamples it with PyAV and streams it to the device in the same WAV reply as the spoken confirmation. Search, charts and lyrics use keyless public services, and the PC host still opens the video in the browser.
 - **Local by default.** Speech recognition, reasoning and speech synthesis never leave your machine. Only tool arguments — a city, a search term, a package name — go out, and only to the service that tool uses.
@@ -88,8 +88,8 @@ This is the repository around [the LLM layer](LLM/README.md): a wake-word assist
 ```mermaid
 flowchart LR
     W["Hey Kate<br/>wake word"] --> M["Microphone<br/>16 kHz mono"]
-    M --> A["ASR<br/>Qwen3-ASR"]
-    A --> L["ask()<br/>LLM + 304 tools"]
+    M --> A["ASR<br/>Voxtral Realtime"]
+    A --> L["ask()<br/>LLM + relevant tools"]
     L --> T["TTS<br/>Kokoro-82M"]
     T --> S["Speaker / ESP32"]
     L -. "live facts" .-> X["Weather · news · home<br/>timers · calendar"]
@@ -100,7 +100,7 @@ flowchart LR
 The pipeline has four models or services, and each one is replaceable:
 
 1. **Wake word** — a small TFLite model watches 16 kHz audio and opens the microphone.
-2. **ASR** — Qwen3-ASR turns the finished utterance into text. End-of-speech detection lives in `ASR/record.py`, so the recognizer does not need a second VAD pass.
+2. **ASR** — Voxtral Mini 4B Realtime 2602 (4-bit quantized, 960 ms streaming delay) turns the finished utterance into text. End-of-speech detection lives in `ASR/record.py`, so the recognizer does not need a second VAD pass.
 3. **LLM** — [`ask()`](LLM/main.py) sends the conversation to LM Studio, resolves automation and tool tags, and returns a short spoken reply.
 4. **TTS** — Kokoro-82M synthesizes the reply in chunks. Playback begins with the first chunk.
 
@@ -133,9 +133,9 @@ On a Windows PC with an NVIDIA GPU, replace PyTorch with the matching CUDA build
 python -m pip install --upgrade torch==2.11.0+cu128 --index-url https://download.pytorch.org/whl/cu128
 ```
 
-PyTorch's [official installer](https://pytorch.org/get-started/locally/) lists the available CUDA builds. Kate falls back to CPU when CUDA is unavailable; Kokoro prints a warning.
+PyTorch's [official installer](https://pytorch.org/get-started/locally/) lists the available CUDA builds. Kate falls back to CPU when CUDA is unavailable.
 
-The first run downloads the Qwen3-ASR and Kokoro weights (a few hundred MB, cached afterwards in the Hugging Face cache). Startup also warms both models so the first real question is not the slow one.
+The first run downloads the Voxtral Realtime (~8.9 GB BF16 weights, loaded 4-bit) and Kokoro weights (cached afterwards in the Hugging Face cache). Startup also warms both models so the first real question is not the slow one.
 
 ### 3. Start LM Studio
 
@@ -213,22 +213,22 @@ sequenceDiagram
 ```
 
 1. **Wait for the wake word.**
-   `wait_for_wake_word()` feeds 80 ms blocks to the microWakeWord model. A detection prints the certainty and returns; every conversation starts with the wake word, while the recent history stays available to the model.
+   `wait_for_wake_word()` feeds 80 ms blocks to the microWakeWord model, loading it once and reusing it between turns. A detection prints the certainty, plays a short rising earcon (disable with `KATE_SOUND_CUES=0`) and returns; every conversation starts with the wake word, while the recent history stays available to the model. Startup prints each loading stage and warms both models before the greeting, so the first question is not the slow one.
 
 2. **Record until the user stops.**
-   `record_wav()` calibrates the room once, keeps 0.3 s of pre-roll so the first word is not clipped, and ends after 0.35 s of silence. A single recording is capped at 15 s, and 10 s of silence before speech cancels the turn.
+   `record_wav()` calibrates the room once, keeps 0.3 s of pre-roll so the first word is not clipped, and ends after 0.8 s of silence. A single recording is capped at 15 s, and 10 s of silence before speech cancels the turn. If nothing is heard, Kate returns to the wake word and recalibrates ambient noise instead of looping with the microphone open.
 
 3. **Transcribe.**
-   Qwen3-ASR runs at 16 kHz with beam search, no timestamps and no VAD filter. `get_speech_end_time()` records the moment the user stopped talking, which is the zero point for the latency line.
+   Voxtral Realtime runs at 16 kHz with greedy decoding, a 960 ms transcription delay and no VAD filter. `get_speech_end_time()` records the moment the user stopped talking, which is the zero point for the latency line.
 
 4. **Think, with tools.**
-   `ask()` assembles the system prompt, the 304-tool catalog and the recent conversation. The model replies in plain text with inline tags such as `<get_weather; "Prague"/>`; Python replaces those tags before anything is spoken. Live-data questions that produce no tag get one quiet retry.
+   `ask()` shortlists the tools that match the question, assembles the system prompt from only those descriptions and the recent conversation, and keeps the rest of the catalog out of the model's context. The model replies in plain text with inline tags such as `<get_weather; "Prague"/>`; Python replaces those tags before anything is spoken. Native function-call markup some local models emit (`<|tool_call_start|>...`, `<tool_call>{...}</tool_call>`, `<function=...>`) is rewritten to the same tags so it is never read aloud. Live-data questions that produce no tag get one quiet retry with a wider shortlist.
 
 5. **Speak while the model is still writing.**
-   `on_sentence` hands complete, safe sentences to Kokoro as they arrive. Chunks of up to 30 words are synthesized in the background, and the first chunk is deliberately kept short so playback starts sooner. The full reply is also written to `output_custom_voice.wav`.
+   `on_sentence` hands complete, safe sentences to Kokoro as they arrive. Chunks of up to 30 words are synthesized in the background, and the first chunk is deliberately kept short so playback starts sooner. Each sentence is queued as soon as the LLM produces it, so synthesis of the next sentence overlaps playback of the previous one. The full reply is also written to `output_custom_voice.wav`.
 
 6. **Handle interruptions and commands.**
-   While Kate speaks, `InterruptDetector` watches the microphone. If you talk over her, playback stops and the next turn starts without the wake word. Phrases like "stop", "repeat that" and "forget everything" are handled by the host before the model is called.
+   While Kate speaks, `InterruptDetector` watches the microphone with the playback stream as an echo reference. If you talk over her, playback stops immediately, the in-flight model request is cancelled, and the speech that triggered the interruption is carried straight into the next recording so the first words are not lost. The next turn starts without the wake word. Being silent - even while her own voice reaches the mic - does not count as an interruption. Phrases like "stop", "repeat that" and "forget everything" are handled by the host before the model is called.
 
 7. **Log and measure.**
    Both sides of the conversation are appended to `conversation_log.txt`, and each turn prints a line such as:
@@ -288,7 +288,7 @@ The ESP bridge also routes bulk automation removal through `quick_command()`, so
 | `X-Music: 1` | This reply contains music; keep the wake word running so "Hey Kate" can stop it |
 | `X-Latency: …` | The same ASR / LLM / first-audio / total line printed on the PC, shown in the ESP32 Serial Monitor |
 
-The first TTS chunk is synthesized **before** the response headers are sent. That way the response starts with audio that is ready and the complete latency line can travel with it. `X-Volume` and `X-Continue` are sent on every reply, with or without audio.
+The first TTS chunk is synthesized **before** the response headers are sent. That way the response starts with audio that is ready and the complete latency line can travel with it. Synthesis already starts while the LLM is streaming safe sentences, so the first chunk is normally ready when the full reply (and the exact `X-Continue`) is known; the response still waits for that full reply before sending headers. `X-Volume` and `X-Continue` are sent on every reply, with or without audio.
 
 ### Timers, reminders and announcements
 
@@ -340,15 +340,18 @@ On the PC, [`Hey_Kate/listen_kate.py`](Hey_Kate/listen_kate.py) wraps the model 
 
 ### Barge-in
 
-The PC host sets `BARGE_IN = True` in [`Final/main.py`](Final/main.py). While Kate speaks, `InterruptDetector` watches for speech that clearly beats the ambient threshold:
+The PC host sets `BARGE_IN = True` in [`Final/main.py`](Final/main.py). While Kate speaks, `InterruptDetector` watches for speech that clearly beats the ambient threshold. It is offline until audio is actually playing, and `_play_audio` feeds each outgoing frame back as an echo reference: the first `INTERRUPT_IGNORE` seconds of real playback measure how loud Kate's own voice is at the microphone, and afterwards that expected echo is subtracted from the mic level. Silence in the room therefore never counts as a barge-in, while speech on top of the echo still does.
+
+When the detector fires, its microphone buffer (the trigger phrase plus a short lead-in and any continued speech) is passed as `prefix` to the next `record_wav()`, so an interruption like "wait, what's the time?" is transcribed instead of being cut off. The output stream is aborted to drop buffered audio, and the LLM streaming request is cancelled via an `Event` passed to `ask(..., cancel=...)`; the cancelled turn is not added to memory.
 
 | Constant | Default | Purpose |
 |---|---|---|
 | `INTERRUPT_GAIN` | `2.0` | Mic level must beat ambient noise by this much |
 | `INTERRUPT_MIN_SECONDS` | `0.35` | Continuous speech needed before playback stops |
-| `INTERRUPT_IGNORE` | `0.5` | Deaf window at playback start, so Kate cannot trigger herself |
+| `INTERRUPT_IGNORE` | `0.5` | Deaf window at actual playback start, also used to learn Kate's echo level |
+| `INTERRUPT_ECHO_MARGIN` | `1.15` | Safety margin on the expected self-echo before subtracting it |
 
-If Kate cuts herself off too easily, raise `INTERRUPT_GAIN` or `INTERRUPT_MIN_SECONDS`. If she triggers on her own first syllable, raise `INTERRUPT_IGNORE`.
+If Kate cuts herself off too easily, raise `INTERRUPT_GAIN`, `INTERRUPT_ECHO_MARGIN` or `INTERRUPT_MIN_SECONDS`. If she misses your interruption, lower them; if she triggers on her own first syllable, raise `INTERRUPT_IGNORE`.
 
 ---
 
@@ -357,7 +360,7 @@ If Kate cuts herself off too easily, raise `INTERRUPT_GAIN` or `INTERRUPT_MIN_SE
 | Stage | Default | Main knob |
 |---|---|---|
 | Wake word | microWakeWord "Hey Kate" | `WAKE_CUTOFF`, `WAKE_WINDOW` |
-| ASR | Qwen3-ASR `Qwen3-ASR` | `KATE_ASR_MODEL`, `KATE_ASR_DEVICE`, `KATE_ASR_COMPUTE_TYPE` |
+| ASR | Voxtral Mini 4B Realtime 2602 (4-bit, 960 ms delay) | `KATE_ASR_MODEL`, `KATE_ASR_DEVICE`, `KATE_ASR_QUANT`, `KATE_ASR_LATENCY_MS` |
 | LLM | `qwen3.5-4b` on LM Studio | `KATE_LLM_MODEL`, `LM_URL` |
 | TTS | Kokoro-82M, `af_heart`, 24 kHz | `VOICE`, `SPEED`, `LANG_CODE` |
 
@@ -365,7 +368,7 @@ On an NVIDIA RTX 4060, `Final/main.py` currently reaches about **1 second** end 
 
 ### Speech recognition
 
-The code defaults to `KATE_ASR_MODEL=Qwen3-ASR`.
+The code defaults to `KATE_ASR_MODEL=mistralai/Voxtral-Mini-4B-Realtime-2602`, 4-bit quantized (`KATE_ASR_QUANT=4bit`), with a 960 ms streaming delay (`KATE_ASR_LATENCY_MS=960`).
 
 ### Speech synthesis
 
@@ -378,7 +381,7 @@ Kokoro runs in-process: no HTTP server, no API key. Its first synthesis compiles
 - trims leading and trailing silence and applies a 5 ms fade to avoid clicks;
 - stops early when barge-in fires and cancels the remaining chunks.
 
-If CUDA is not available, Kokoro warns and runs on the CPU — correct, but noticeably slower.
+If CUDA is not available, Kokoro runs on the CPU — correct, but noticeably slower.
 
 ---
 
@@ -399,11 +402,16 @@ LM_URL=http://localhost:1234/v1/chat/completions
 
 | Variable | Default | Used by | Purpose |
 |---|---|---|---|
-| `LM_URL` | `http://localhost:1234/v1/chat/completions` | `LLM/main.py` | LM Studio endpoint, loopback or LAN |
-| `KATE_LLM_MODEL` | `qwen3.5-4b` | `LLM/main.py` | Model ID requested from LM Studio |
-| `KATE_ASR_MODEL` | `Qwen3-ASR` | `ASR/main.py` | Any Qwen-ASR model name |
+| `LM_URL` | `http://localhost:1234/v1/chat/completions` | `LLM/main.py` | OpenAI-compatible endpoint (LM Studio, Unsloth Studio, …); a bare host or `/v1` base URL is completed automatically |
+| `LM_API_KEY` | — | `LLM/main.py` | Bearer token for servers that require auth (Unsloth Studio `sk-unsloth-…`); `UNSLOTH_STUDIO_AUTH_TOKEN` is also accepted |
+| `KATE_LLM_MAX_TOKENS` | `1024` | `LLM/main.py` | Reply token cap; reasoning models spend part of it on hidden thinking, and an empty reply is retried once with a larger cap |
+| `KATE_LLM_MODEL` | `qwen3.5-4b` | `LLM/main.py` | Model ID requested from the server |
+| `KATE_ASR_MODEL` | `mistralai/Voxtral-Mini-4B-Realtime-2602` | `ASR/main.py` | Hugging Face model id |
 | `KATE_ASR_DEVICE` | auto | `ASR/main.py` | `cuda:0` or `cpu` |
-| `KATE_ASR_COMPUTE_TYPE` | `float16` / `int8` | `ASR/main.py` | `float16` on CUDA, `int8` on CPU |
+| `KATE_ASR_QUANT` | `4bit` | `ASR/main.py` | `4bit` (bitsandbytes NF4), `8bit` or `none` |
+| `KATE_ASR_LATENCY_MS` | `960` | `ASR/main.py` | Streaming transcription delay in ms (multiple of 80) |
+| `KATE_ASR_ATTN` | auto | `ASR/main.py` | Attention implementation (`sdpa`, `eager`, `flash_attention_2`) |
+| `KATE_SOUND_CUES` | `1` | PC host | Play a short earcon when the wake word is detected; set to `0` to mute |
 | `KATE_SAVE_RECORDINGS` | `0` | ESP bridge | Keep every ESP prompt as a WAV |
 | `KATE_SAVE_DEBUG_WAV` | `0` | ESP bridge | Keep the normalized ASR input |
 | `WEATHER_API_KEY` | — | Weather tools | Current weather from WeatherAPI |
@@ -412,7 +420,7 @@ LM_URL=http://localhost:1234/v1/chat/completions
 
 ### Tool settings
 
-The tools add their own variables — Home Assistant (`HA_URL`, `HA_TOKEN`), Wake-on-LAN (`WOL_DEVICES`, `WOL_BROADCAST`), defaults (`DEFAULT_LOCATION`, `DEFAULT_COUNTRY`, `DEFAULT_TIP`, `DEFAULT_VAT`, `EXPENSE_CURRENCY`), the briefing switch, disabled tools and the runtime file paths. They are documented in the [LLM README configuration section](LLM/README.md#configuration).
+The tools add their own variables — Home Assistant (`HA_URL`, `HA_TOKEN`), Wake-on-LAN (`WOL_DEVICES`, `WOL_BROADCAST`), defaults (`DEFAULT_LOCATION`, `DEFAULT_COUNTRY`, `DEFAULT_TIP`, `DEFAULT_VAT`, `EXPENSE_CURRENCY`), tool shortlisting (`KATE_TOOL_LIMIT`, `KATE_TOOL_ROUTING`), the briefing switch, disabled tools and the runtime file paths. They are documented in the [LLM README configuration section](LLM/README.md#configuration).
 
 ### ESP32 sketch constants
 
@@ -485,14 +493,17 @@ The pipeline is importable, not just runnable. The full LLM surface — `ask`, `
 
 | Function | Returns | Notes |
 |---|---|---|
-| `ASR.main.asr()` | `str` | Records from the microphone, transcribes and returns text |
+| `ASR.main.asr(prefix_pcm=b"")` | `str` | Records from the microphone, transcribes and returns text; optional captured barge-in audio is prepended |
 | `ASR.main.warmup()` | `None` | Pays the first-inference cost at startup |
-| `ASR.main.model.transcribe(audio, language)` | list | Qwen-shaped adapter used by the ESP bridge |
-| `ASR.record.record_wav()` | `bytes` | Complete WAV bytes; nothing is written to disk |
-| `ASR.record.calibrate()` | `float` | Measures ambient noise once and caches the threshold |
-| `ASR.record.InterruptDetector` | context manager | Sets `event` when the user talks over playback |
+| `ASR.main.model.transcribe(audio, language)` | list | Voxtral adapter (`[result.text]`) used by the ESP bridge |
+| `ASR.record.record_wav(prefix=b"")` | `bytes` | Complete WAV bytes; nothing is written to disk |
+| `ASR.record.calibrate(force=False)` | `float` | Measures ambient noise once and caches the threshold; `force=True` recalibrates |
+| `ASR.record.InterruptDetector` | context manager | Sets `event` when the user talks over playback; `captured_audio` returns the raw PCM around the interruption |
 | `TTS.main.synthesize(text)` | `bytes` | Whole reply as WAV bytes |
 | `TTS.main.stream_generate_audio(text, stop=None)` | generator | `(audio, sample_rate)` per chunk |
+| `TTS.main.submit_text(text)` | `list[Future]` | Queues all chunks now so synthesis can overlap streaming text |
+| `TTS.main.audio_from_futures(futures, stop=None)` | generator | `(audio, sample_rate)` for submitted futures, in order |
+| `TTS.main.cancel_futures(futures)` | `None` | Cancels queued chunks that are no longer needed |
 | `TTS.main.clean_text(text)` | `str` | Removes markdown before speaking |
 | `TTS.main.split_text(text)` | `list[str]` | The chunks the streamer will use |
 | `TTS.main.warmup()` | `None` | Compiles GPU kernels before the first reply |
@@ -542,13 +553,13 @@ Edit `VOICE`, `SPEED` or `LANG_CODE` in [`TTS/main.py`](TTS/main.py). `af_heart`
 
 ### Change the models
 
-- **ASR:** set `KATE_ASR_MODEL` in `.env` (`small.en`, `base.en`, or a larger multilingual model).
+- **ASR:** set `KATE_ASR_MODEL` in `.env` (default `mistralai/Voxtral-Mini-4B-Realtime-2602`), `KATE_ASR_QUANT`, or `KATE_ASR_LATENCY_MS`.
 - **LLM:** set `KATE_LLM_MODEL` and `LM_URL`.
 - **TTS:** edit the Kokoro constants above.
 
 ### Add a tool
 
-Adding a tool automatically adds it to the chat prompt and makes it available as an automation block. The step-by-step recipe — function, `_tool()` spec, `_EXTRA_FUNCS` registration and a test — is in the [LLM README](LLM/README.md#extending-the-catalog). Restart the host afterwards: the catalog is built at import time.
+Adding a tool automatically adds it to the catalog and makes it available both to the per-request shortlist and as an automation block. The step-by-step recipe — function, `_tool()` spec, `_EXTRA_FUNCS` registration and a test — is in the [LLM README](LLM/README.md#extending-the-catalog). Restart the host afterwards: the catalog is built at import time.
 
 ### Teach a new wake word
 
@@ -562,12 +573,12 @@ Any host only needs the public functions above. The ESP bridge is a good templat
 
 ## Design notes
 
-- **Latency is a pipeline property.** The LLM caps replies at 128 tokens, skips hidden reasoning, streams sentences and lets TTS start early. The first spoken chunk is shorter than the rest on purpose.
-- **Endpointing happens before recognition.** `record.py` decides when the user stopped talking; Qwen3-ASR runs without a second VAD pass. That keeps the ASR call simple and the turn boundary predictable.
+- **Latency is a pipeline property.** The LLM caps replies (1024 tokens by default so reasoning models can finish their hidden thinking), shortlists tools, streams sentences and lets TTS start early. Simple turns — capability questions, bare acknowledgments, song-identification questions and explicit recurring reminders — skip the model entirely. The first spoken chunk is shorter than the rest on purpose.
+- **Endpointing happens before recognition.** `record.py` decides when the user stopped talking; Voxtral Realtime runs without a second VAD pass. That keeps the ASR call simple and the turn boundary predictable.
 - **The ESP32 is a thin client with a local trigger.** The wake word must run on the device, or the microphone would have to stream continuously. Everything after that is server work.
 - **Connections are kept warm.** The PC reuses a `requests.Session` for LM Studio, keeps its PortAudio output stream open, and the ESP32 opens its upload connection before the wake word fires. Startup cost is moved out of the conversation.
 - **Announcements are pushed, not polled.** The long poll means a timer or automation reaches the device immediately, while a heartbeat keeps the link honest when nothing happens.
-- **The ESP bridge is allowed to bypass the model.** Bulk automation removal uses `quick_command()`, because a deterministic request should not depend on a small local model getting a tag exactly right.
+- **The ESP bridge is allowed to bypass the model.** Bulk automation removal uses `quick_command()`, because a deterministic request should not depend on a small local model getting a tag exactly right. Explicit recurring reminders are handled the same way inside `ask()`, so "remind me every Monday at 9 to take pills" cannot become a one-off reminder or ask for a day that was already given.
 - **Failures are spoken, not crashed.** A failed tool returns a short apology; a failed LLM turn is replaced with "Sorry, something went wrong on my side." The ESP gets `204` when there is nothing to say.
 - **Private by default.** The conversation stays on the machine or the LAN. Only tool arguments leave the network.
 
@@ -582,10 +593,9 @@ Any host only needs the public functions above. The ESP bridge is a good templat
 | Wake word never fires | Mic muted, wrong input device, or model config mismatch | Check the input device and mic level; confirm the `.tflite` and JSON match |
 | Wake word fires constantly | Room noise or a cutoff that is too low | Raise `WAKE_CUTOFF`, reduce `MIC_GAIN`, check `hey_kate.json` |
 | ASR hears nothing | Calibration threshold too high or mic too quiet | Restart and stay quiet during calibration; raise the mic level |
-| ASR is slow | Model too large or running on CPU | Use `small.en`/`base.en`, check `KATE_ASR_DEVICE`, install the CUDA PyTorch build |
-| "CUDA not available" warning from Kokoro | PyTorch has no CUDA build, or the driver is missing | Install the matching `torch` CUDA wheel |
-| TTS is slow or choppy | CPU synthesis, or the first run is still warming up | Check the warning, run `python TTS/main.py`, keep the first reply short |
-| Kate cuts herself off | Barge-in threshold too sensitive | Raise `INTERRUPT_GAIN` or `INTERRUPT_MIN_SECONDS` |
+| ASR is slow | Running on CPU or full precision | Keep `KATE_ASR_QUANT=4bit`, check `KATE_ASR_DEVICE`, install the CUDA PyTorch build |
+| TTS is slow or choppy | PyTorch has no CUDA build, or the first run is still warming up | Install the matching `torch` CUDA wheel; run `python TTS/main.py`; keep the first reply short |
+| Kate cuts herself off | Barge-in threshold too sensitive | Raise `INTERRUPT_GAIN`, `INTERRUPT_ECHO_MARGIN` or `INTERRUPT_MIN_SECONDS` |
 | Kate ignores barge-in | Threshold too high or the pause too long | Lower `INTERRUPT_GAIN` / `INTERRUPT_MIN_SECONDS` |
 | Tags are read aloud | Tag malformed, unknown or never closed | See the [tag protocol](LLM/README.md#the-tag-protocol); check `DISABLED_TOOLS` |
 | Weather says there is no key | `WEATHER_API_KEY` missing | Add it to `.env` |
@@ -606,7 +616,7 @@ Any host only needs the public functions above. The ESP bridge is a good templat
 
 ## Related
 
-- [LLM README](LLM/README.md) — the brain: tag protocol, 304-tool catalog, automations, memory and configuration
+- [LLM README](LLM/README.md) — the brain: tag protocol, tool shortlisting, automations, memory and configuration
 - [PC host](Final/main.py) — wake word, streaming speech and barge-in
 - [ESP32 bridge](ESP/on-pc/server.py) — FastAPI server for the device
 - [ESP32 sketch](ESP/on-esp/voice_assistant.ino) — wake word, microphone and playback firmware

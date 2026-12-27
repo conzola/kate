@@ -23,9 +23,9 @@ import uuid
 from pathlib import Path
 
 try:
-    from .tools import TOOLS, TOOL_FUNCTIONS, call_tool, example_value
+    from .tools import AUTOMATION_EXCLUDED, TOOLS, TOOL_FUNCTIONS, call_tool, example_value
 except ImportError:  # run directly: python LLM/automatization.py
-    from tools import TOOLS, TOOL_FUNCTIONS, call_tool, example_value
+    from tools import AUTOMATION_EXCLUDED, TOOLS, TOOL_FUNCTIONS, call_tool, example_value
 
 AUTOMATIONS_FILE = Path(os.environ.get(
     "AUTOMATIONS_FILE",
@@ -49,9 +49,20 @@ AUTOMATION_NAME_RE = re.compile(
 
 
 # ---- blocks ----------------------------------------------------------------
-def blocks() -> list:
-    """The block catalog: every tool from tools.py is one block."""
-    return [spec.get("function", {}) for spec in TOOLS]
+def blocks(names=None) -> list:
+    """The block catalog: the tools that make sense inside a scheduled automation.
+
+    Live-only tools such as timers, reminders and calendar writes are listed in
+    tools.AUTOMATION_EXCLUDED. With `names`, only those tools are returned so a
+    request-specific shortlist can keep the automation prompt small too.
+    """
+    wanted = None if names is None else set(names)
+    return [
+        spec.get("function", {})
+        for spec in TOOLS
+        if spec.get("function", {}).get("name") not in AUTOMATION_EXCLUDED
+        and (wanted is None or spec.get("function", {}).get("name") in wanted)
+    ]
 
 
 def _block_params(name: str) -> dict:
@@ -375,6 +386,7 @@ def _phrase(block: str, plain: str, with_arg: str, label: str, label_arg: str) -
 
 
 # block: what Kate says she will do (without / with an argument), then the short name (without / with)
+_phrase("say", "say a message", "remind you to {arg}", "a reminder", "{arg}")
 _phrase("get_forecast", "tell you the forecast", "tell you the forecast for {arg}", "the forecast", "{arg} forecast")
 _phrase("rain_check", "tell you if it will rain", "tell you if it will rain in {arg}", "the rain check", "{arg} rain check")
 _phrase("get_sun_times", "tell you sunrise and sunset", "tell you sunrise and sunset for {arg}", "sun times", "{arg} sun times")
@@ -848,13 +860,34 @@ def resolve_automation_tags(text: str, path=None) -> tuple:
     return _tidy("".join(pieces)), len(parsed)
 
 
-def automation_prompt() -> str:
-    """Describe the automation tag syntax for the system prompt."""
+# Short reminder used when the request is not about scheduling. The full block
+# catalog is only rendered when the user actually asks for something recurring.
+AUTOMATION_HINT = (
+    'If the user asks for something that should run repeatedly or on a schedule, '
+    'write an automation tag: <new_automatization; time="10:00, every day"; '
+    'actions="get_weather=\\"Prague\\""/>. For a recurring reminder, use the say block: '
+    '<new_automatization; time="every Monday at 9 AM"; actions=\'say="take your pills"\'/>. '
+    'List them with <list_automatizations/> and remove one with '
+    '<remove_automatization; name="..."/>.'
+)
+
+
+def automation_prompt(names=None) -> str:
+    """Describe the automation tag syntax for the system prompt.
+
+    With `names`, only those tool blocks are listed, matching the shortlist
+    already chosen for the turn. Without it, the full block catalog is shown.
+    """
     lines = [
         "You can schedule automations, little workflows that run later on their own, "
         "by writing one tag; the tag is replaced by the real confirmation before the "
         "user sees your message. Use them only when the user asks for something "
         "repeated or scheduled, like every day at ten.",
+        "",
+        "IMPORTANT: Anything that repeats (every day, every Monday, weekdays, daily) MUST use "
+        "<new_automatization>, never set_timer, set_reminder or add_event. For a recurring "
+        "reminder use the say block: <new_automatization; time=\"every Monday at 9 AM\"; "
+        "actions='say=\"take your pills\"'/>.",
         "",
         'Create: <new_automatization; time="10:00, every day"; actions="get_weather=\\"Prague\\""/>',
         '- time: when it runs, for example "10:00, every day", "every Monday at 9 AM", '
@@ -873,9 +906,11 @@ def automation_prompt() -> str:
         "- If the user names one thing and several match equally well, the tag asks them "
         "which one by itself; you never need to ask.",
         "",
-        "Available blocks (each block is one of your tools):",
+        "Available blocks (each block is one of your tools):"
+        if names is None else
+        "Available blocks for this request (a shortlist of your tools):",
     ]
-    for fn in blocks():
+    for fn in blocks(names):
         name = fn.get("name", "")
         props = fn.get("parameters", {}).get("properties", {})
         needed = [k for k in fn.get("parameters", {}).get("required", []) if k in props] or list(props)[:1]
@@ -936,6 +971,86 @@ def quick_command(text: str, path=None, last_reply: str = "") -> str:
     if wanted and not known and not _PURE_ALL.search(low):
         return None  # it names something I do not recognize: let the LLM sort it out
     return remove_many(" ".join(sorted(known)), path=path, remove_all=True)[1]
+
+
+# ---- fast path: explicit recurring reminders without asking the LLM ---------
+_RECUR_PHRASE_RE = re.compile(
+    r"\b(?:(?:every|each)\s+(?:other\s+|single\s+)?"
+    r"(?:day|morning|afternoon|evening|night|week|weekday|weekend|month|hour|minute|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d+\s*(?:minutes?|mins?|hours?))"
+    r"|daily|weekly|hourly"
+    r"|on\s+(?:weekdays?|weekends?)"
+    r"|weekdays|weekends"
+    r"|(?:every\s+|each\s+|on\s+)?(?:mondays|tuesdays|wednesdays|thursdays|fridays|saturdays|sundays))\b",
+    re.IGNORECASE,
+)
+
+_TIME_SUFFIX_RE = re.compile(
+    r"^(?:\s*,?\s*(?:at\s+)?)"
+    r"(?:\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?"
+    r"|noon|midnight"
+    r"|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+    r"(?:\s+(?:a\.?m\.?|p\.?m\.?))?)"
+    r"(?=\s|$|[,.!?;])",
+    re.IGNORECASE,
+)
+
+
+def _recurring_reminder(text: str):
+    """Return (task, trigger) for a clear recurring reminder request, else (None, None)."""
+    text = (text or "").strip()
+    if not re.search(r"\b(?:remind(?:\s+me)?|reminder)\b", text, re.IGNORECASE):
+        return None, None
+    match = _RECUR_PHRASE_RE.search(text)
+    if not match:
+        return None, None
+    end = match.end()
+    extra = _TIME_SUFFIX_RE.match(text[end:])
+    stop = end + (extra.end() if extra else 0)
+    trigger, error = parse_trigger(text[match.start():stop])
+    if error or not trigger:
+        return None, None
+    rest = " ".join((text[:match.start()] + " " + text[stop:]).split())
+    for _ in range(5):
+        before = rest
+        rest = re.sub(r"^(?:please|hey|kate|ok(?:ay)?|so|well)\b[\s,]*", "", rest, flags=re.IGNORECASE)
+        rest = re.sub(r"^(?:can|could|would|will)\s+you\s+(?:please\s+)?", "", rest, flags=re.IGNORECASE)
+        rest = re.sub(r"^remind\s+me\b[\s,]*", "", rest, flags=re.IGNORECASE)
+        rest = re.sub(
+            r"^(?:set|create|make|add|start|schedule)\s+(?:me\s+)?(?:a\s+|an\s+)?"
+            r"(?:(?:recurring|repeating|repeat|daily|weekly|hourly|regular|standing)\s+)*"
+            r"(?:reminder|alarm|automation|schedule)\b[\s,]*",
+            "", rest, flags=re.IGNORECASE,
+        )
+        rest = rest.strip(" ,;:.-")
+        if rest == before:
+            break
+    if not re.match(r"^to\b", rest, re.IGNORECASE):
+        return None, None
+    task = re.sub(r"^to\b[\s,]*", "", rest, flags=re.IGNORECASE).strip(" ,;:.-!?")
+    task = re.sub(r"\s+(?:please|thanks|thank you)$", "", task, flags=re.IGNORECASE).strip(" ,;:.-!?")
+    if not task or len(task) > 200 or any(ch in task for ch in "<>\n\r"):
+        return None, None
+    return task, trigger
+
+
+def quick_recurring_reminder(text: str, path=None) -> str:
+    """Set up an explicit recurring reminder directly and return the confirmation.
+
+    Handles sentences like 'Remind me every Monday at 9 to take pills' without a
+    model call, so a small local model cannot pick a one-off reminder or ask for
+    a day that was already given. Returns None for anything less clear.
+    """
+    task, trigger = _recurring_reminder(text)
+    if not task:
+        return None
+    safe = task.replace("\\", " ").replace('"', "'").strip()
+    when = trigger_phrase(trigger)
+    tag = f'<new_automatization; time="{when}"; actions="say=\\"{safe}\\""/>'
+    resolved, count = resolve_automation_tags(tag, path=path)
+    if count and resolved.startswith(("All set", "You already have")):
+        return resolved
+    return None
 
 
 if __name__ == "__main__":

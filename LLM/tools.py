@@ -172,6 +172,12 @@ def get_time() -> str:
     )
 
 
+def say(message: str = "") -> str:
+    """Speak a short message; mainly the action of a recurring reminder automation."""
+    text = " ".join((message or "").split()).rstrip(" .")
+    return text or "Reminder"
+
+
 # ---- news: headlines, and more about one story ------------------------------
 _NEWS_SECTIONS = {"world": "WORLD", "business": "BUSINESS", "technology": "TECHNOLOGY", "tech": "TECHNOLOGY",
                   "entertainment": "ENTERTAINMENT", "sports": "SPORTS", "sport": "SPORTS",
@@ -11656,6 +11662,14 @@ _MORE_SPECS8 = [
 ]
 _EXTRA_SPECS.extend(_MORE_SPECS8)
 
+# ---- specs for the automation message block ---------------------------------
+_MORE_SPECS9 = [
+    _tool("say", "Speak a short message aloud, mainly as the action in a recurring reminder automation. "
+          "Use for 'remind me every Monday to take pills' as a repeating reminder.",
+          {"message": _text("The message to say, e.g. 'take your pills'.")}, ["message"]),
+]
+_EXTRA_SPECS.extend(_MORE_SPECS9)
+
 
 
 _DISABLED = {n.strip().lower() for n in _env("DISABLED_TOOLS").split(",") if n.strip()}
@@ -11675,7 +11689,7 @@ TOOL_FUNCTIONS = {
 }
 
 _EXTRA_FUNCS = {
-    "calculate": calculate, "convert_units": convert_units, "convert_currency": convert_currency,
+    "say": say, "calculate": calculate, "convert_units": convert_units, "convert_currency": convert_currency,
     "get_crypto_price": get_crypto_price, "define_word": define_word, "wiki_summary": wiki_summary,
     "translate": translate, "spell_word": spell_word, "world_time": world_time,
     "get_forecast": get_forecast, "get_sun_times": get_sun_times, "get_air_quality": get_air_quality,
@@ -12112,7 +12126,7 @@ def resolve_tool_tags(text: str) -> tuple:
         calls += 1
         result, error = _call_tool_function(name, args, kwargs)
         if error:
-            result = f"Sorry, I could not get that ({name.replace('_', ' ')} failed)"
+            result = "Sorry, I couldn't do that right now."
         pieces.append(text[last:start])
         pieces.append(result)
         last = end
@@ -12132,8 +12146,291 @@ def example_value(prop: dict) -> str:
     return match.group(1) if match else "value"
 
 
-def tool_prompt() -> str:
-    """Describe the tag syntax for the system prompt."""
+# ---- per-request tool routing ----------------------------------------------
+# The catalog is large. Sending every description to a small local model on
+# every turn makes the prompt huge and buries the tool the user actually
+# needs. Each turn shortlists a few tools by matching the request against
+# tool names and descriptions, plus a small core that common voice turns need.
+
+TOOL_GROUPS = {
+    "Time, weather & sky": (
+        "get_time", "get_weather", "get_forecast", "rain_check", "get_sun_times",
+        "get_air_quality", "uv_index", "wind_info", "get_pollen", "moon_phase", "world_time",
+        "convert_time", "days_until", "calendar_facts", "next_holiday", "name_day",
+        "daily_briefing", "what_to_wear", "clock_change", "long_weekends", "time_until",
+        "weather_on_date", "air_quality_forecast", "golden_hour", "aurora_forecast", "sky_tonight",
+        "meteor_shower", "snow_report", "driving_conditions", "surf_report", "frost_risk",
+        "plant_water", "laundry_drying", "stargazing_conditions", "constellation_info",
+    ),
+    "Travel & places": (
+        "flight_time", "jet_lag_plan", "packing_list", "power_plug", "airport_lookup",
+        "emergency_numbers", "shoe_size", "ring_size", "meeting_time_overlap",
+    ),
+    "News & internet": (
+        "get_news", "news_details", "public_ip", "website_status", "ping_host", "github_repo",
+        "package_info", "get_earthquakes", "iss_location", "sports_scores", "get_stock_price",
+        "get_crypto_price", "convert_currency", "country_info", "ip_lookup", "dns_lookup",
+        "ssl_expiry", "next_launch", "hacker_news", "read_rss", "reddit_top", "arxiv_search",
+        "trending_searches", "stackoverflow_search", "github_user", "domain_info", "link_preview",
+    ),
+    "Timers & device": (
+        "set_timer", "set_reminder", "list_timers", "cancel_timer", "stopwatch", "cook_timer",
+        "set_volume", "get_volume", "pc_status", "smart_home", "home_status", "wake_on_lan",
+        "pomodoro", "media_control", "open_website", "local_ip", "top_processes", "find_file", "say",
+    ),
+    "Notes, lists & calendar": (
+        "add_note", "read_notes", "clear_notes", "add_to_list", "read_list", "remove_from_list",
+        "clear_list", "add_event", "get_events", "cancel_event",
+    ),
+    "Personal tracking": (
+        "log_habit", "habit_stats", "add_birthday", "get_birthdays", "remove_birthday",
+        "log_expense", "spending_summary", "undo_last_expense", "set_home_location", "log_weight",
+        "weight_trend", "remember_fact", "recall_fact", "save_contact", "get_contact", "log_mood",
+        "mood_trend", "log_debt", "debts_summary", "add_subscription", "subscriptions_total",
+        "set_budget", "budget_status", "log_journal", "read_journal", "weekly_review",
+    ),
+    "Knowledge & language": (
+        "define_word", "wiki_summary", "translate", "spell_word", "morse_code", "word_finder",
+        "today_in_history", "book_search", "anime_info", "pokemon_info", "random_wikipedia",
+        "animal_sound", "nato_alphabet", "anagram_check", "word_count", "change_case",
+        "caesar_cipher", "periodic_element", "planet_info", "postal_code", "word_origin",
+        "pronounce_word", "acronym_expand", "city_info", "movie_info", "readability_score",
+        "slugify", "anonymize_text", "extract_entities",
+    ),
+    "Food, health & fitness": (
+        "recipe_search", "recipe_by_ingredient", "cooking_measure", "nutrition_info",
+        "cocktail_recipe", "bmi", "daily_calories", "heart_rate_zones", "water_intake",
+        "pace_calculator", "quick_workout", "sleep_calculator", "fuel_cost", "recipe_scaler",
+        "one_rep_max", "calories_burned", "race_predictor", "body_fat", "macro_split",
+        "breathing_exercise", "coffee_ratio", "oven_temperature", "food_safety_temp",
+        "defrost_time", "wine_pairing", "tea_brew", "blood_pressure_check", "pregnancy_due_date",
+        "pet_food", "fit_check", "rice_ratio", "pizza_dough", "brine_calculator", "cake_pan",
+        "spice_substitute", "freezer_storage", "a1c_convert", "cholesterol_ratio", "ideal_weight",
+        "protein_target", "bac_estimate",
+    ),
+    "Math & money": (
+        "calculate", "statistics_summary", "roman_numerals", "number_to_words", "base_converter",
+        "convert_units", "tip_split", "date_math", "distance_between", "compare_deals",
+        "loan_payment", "compound_interest", "vat_calculator", "discount_calculator",
+        "electricity_cost", "hourly_wage", "percentage_change", "savings_goal", "fraction_tools",
+        "number_theory", "quadratic_solver", "shape_calculator", "working_days", "fuel_economy",
+        "triangle_solver", "combinatorics", "sequence_calc", "light_travel_time", "rule_of_72",
+        "profit_margin", "loan_payoff", "inflation_adjust", "credit_payoff", "emergency_fund",
+        "rent_affordability", "grade_needed",
+    ),
+    "Tech & DIY": (
+        "password_generator", "ohms_law", "paint_calculator", "download_time", "subnet_calculator",
+        "led_resistor", "resistor_code", "battery_life", "unix_time", "base64_tool", "hash_text",
+        "uuid_generator", "color_converter", "http_status_info", "port_info", "cron_explain",
+        "mac_vendor", "tile_calculator", "concrete_calculator", "wire_gauge", "solar_panels",
+        "json_format", "regex_test", "jwt_decode", "text_diff", "wallpaper_calculator",
+        "board_foot", "roof_pitch", "stair_calculator", "mulch_calculator", "grass_seed",
+        "fence_calculator", "room_heating", "dns_records", "email_validator", "redirect_chain",
+        "password_strength", "cron_next", "mime_type", "chmod_calculator", "user_agent_parse",
+        "xml_format",
+    ),
+    "Fun & randomness": (
+        "flip_coin", "roll_dice", "random_number", "pick_random", "tell_joke", "fun_fact",
+        "magic_8ball", "inspire_me", "cat_fact", "number_fact", "trivia", "zodiac_sign", "xkcd",
+        "people_in_space", "tv_next_episode", "game_deals", "dnd_spell", "rock_paper_scissors",
+        "fortune_cookie", "tarot_card", "lottery_numbers", "riddle", "would_you_rather",
+        "story_starter", "gpa_calculator",
+    ),
+    "Music": (
+        "play_music", "music_search", "music_lyrics", "music_charts", "music_artist",
+        "transpose_chords",
+    ),
+}
+
+# Tools that almost every voice turn may need, even when the wording does not
+# match their description (short follow-ups like "and tomorrow?").
+CORE_TOOLS = (
+    "get_time", "get_weather", "get_forecast", "get_news",
+    "set_timer", "set_reminder", "cancel_timer", "list_timers", "wiki_summary",
+)
+
+try:
+    TOOL_LIMIT = max(1, int(_env("KATE_TOOL_LIMIT", "20")))
+except ValueError:
+    TOOL_LIMIT = 20
+
+_STOP_WORDS = frozenset("""a an the is are was were be been being am do does did have has had
+i you he she it we they me him her us them my your his its our their this that these those
+what which who whom whose when where why how can could should would will shall may might must
+to of in on at by for with about from as into like through after before between out up down
+off over under again then once here there all any both each few more most other some such no
+nor not only own same so than too very just also please tell give show find let make get got
+want need know say said really quite maybe thanks thank hey hi hello ok okay top best quick
+every""".split())
+
+# Plain-language words that should also look for the word a tool description
+# uses ("schedule" -> "calendar", "headline" -> "news").
+_QUERY_SYNONYMS = {
+    "schedule": ("calendar",), "agenda": ("calendar",),
+    "headline": ("news",), "news": ("headline",),
+    "spend": ("expense",), "spent": ("expense",), "expenses": ("expense",),
+    "song": ("music",), "songs": ("music",),
+    "sunset": ("sun",), "sunrise": ("sun",),
+    "salary": ("wage",), "wage": ("salary",),
+    "mortgage": ("loan",), "translation": ("translate",),
+    "km": ("kilometers",), "kilometre": ("kilometers",), "kilometer": ("kilometers",),
+    "miles": ("mile",),
+}
+
+
+def _stem(word: str) -> str:
+    word = (word or "").lower()
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and word.endswith("ing"):
+        return word[:-3]
+    if len(word) > 4 and word.endswith("ed"):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("es"):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s"):
+        return word[:-1]
+    return word
+
+
+def _tokens(text: str) -> list:
+    return [_stem(word) for word in re.findall(r"[a-z0-9]+", (text or "").lower())]
+
+
+_TOOL_INDEX = None
+
+
+def _tool_index() -> tuple:
+    """Lazily index the catalog for lexical retrieval: (docs, df, total)."""
+    global _TOOL_INDEX
+    if _TOOL_INDEX is None:
+        docs, df = {}, collections.Counter()
+        for spec in TOOLS:
+            fn = spec.get("function", {})
+            name = fn.get("name", "")
+            if not name:
+                continue
+            description = fn.get("description", "")
+            props = fn.get("parameters", {}).get("properties", {}) or {}
+            name_tokens = {_stem(w) for w in name.split("_") if _stem(w) not in _STOP_WORDS}
+            desc_text = " ".join([description, *map(str, props.keys())])
+            desc_tokens = {t for t in _tokens(desc_text) if t not in _STOP_WORDS}
+            ordered = " ".join(t for t in _tokens(desc_text) if t not in _STOP_WORDS)
+            docs[name] = (desc_tokens, name_tokens, ordered)
+            df.update(name_tokens | desc_tokens)
+        _TOOL_INDEX = (docs, df, len(docs))
+    return _TOOL_INDEX
+
+
+def select_tools(query: str, limit: int = None, include=()) -> list:
+    """Pick the tool names worth showing to the model for one request.
+
+    Scores tool names and descriptions against the request words (with a few
+    synonyms and two-word phrase bonuses), keeps the core tools and tools used
+    in the previous turn, and fills the remaining slots up to `limit`.
+    """
+    limit = TOOL_LIMIT if limit is None else max(1, int(limit))
+    docs, df, total = _tool_index()
+    chosen = [name for name in CORE_TOOLS if name in TOOL_FUNCTIONS]
+    if not docs:
+        return chosen
+    raw_words = [
+        word for word in re.findall(r"[a-z0-9]+", (query or "").lower())
+        if len(word) > 1 and _stem(word) not in _STOP_WORDS
+    ]
+    query_tokens = [_stem(word) for word in raw_words]
+    expanded = list(query_tokens)
+    for token in query_tokens:
+        for extra in _QUERY_SYNONYMS.get(token, ()):
+            extra = _stem(extra)
+            if extra not in expanded:
+                expanded.append(extra)
+    scores = {}
+    for name, (desc_tokens, name_tokens, phrase_text) in docs.items():
+        score = 0.0
+        for i, token in enumerate(expanded):
+            if token not in name_tokens and token not in desc_tokens:
+                continue
+            idf = math.log(1 + total / (1 + df[token]))
+            weight = 0.6 if i >= len(query_tokens) else 1.0
+            score += (1.75 if token in name_tokens else 1.0) * idf * weight
+        for i in range(len(raw_words) - 1):
+            phrase = _stem(raw_words[i]) + " " + _stem(raw_words[i + 1])
+            if phrase in phrase_text:
+                score += 2.0
+        if score > 0:
+            scores[name] = score
+    ranked = sorted(scores, key=lambda name: (-scores[name], name))
+    for name in ranked:
+        if len(chosen) >= limit:
+            break
+        if name not in chosen:
+            chosen.append(name)
+    for name in include:
+        if name in TOOL_FUNCTIONS and name not in chosen:
+            chosen.append(name)
+    return chosen
+
+
+def used_tools(text: str) -> list:
+    """Tool names that appear as tags in text, in order, for follow-up turns."""
+    names = []
+    for match in TOOL_TAG_RE.finditer(text or ""):
+        name = match.group(1).lower()
+        if name in TOOL_FUNCTIONS and name not in names:
+            names.append(name)
+    return names
+
+
+_AUTOMATION_INTENT_RE = re.compile(
+    r"\b(?:automations?|automate|scheduled|scheduling|recurring|\bdaily\b|\bweekly\b|\bmonthly\b|\bhourly\b|"
+    r"every\s+(?:other\s+|single\s+)?(?:day|morning|evening|night|week|weekday|weekend|month|hour|minute|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d+)|"
+    r"each\s+(?:day|morning|evening|night|week|weekday|weekend|month|hour|minute|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?|"
+    r"on\s+(?:weekdays?|weekends?|(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)s))\b",
+    re.IGNORECASE,
+)
+
+
+def wants_automation(text: str) -> bool:
+    """Whether the request is about something recurring or scheduled."""
+    return bool(_AUTOMATION_INTENT_RE.search(text or ""))
+
+
+def capability_summary() -> str:
+    """A short spoken answer to 'what can you do?', without tool-count boasting."""
+    return (
+        "I can check the weather, forecast and air quality, read the news, set timers and "
+        "reminders, play music, and control smart-home devices. I can also keep notes, lists "
+        "and your calendar, convert units and currencies, translate, look up facts, and help "
+        "with cooking, workouts and travel. You can schedule recurring things too, like a "
+        "morning briefing or a weekly reminder. Just ask in plain language."
+    )
+
+
+def _spec_prompt_line(spec: dict) -> str:
+    fn = spec.get("function", {})
+    name = fn.get("name", "")
+    props = fn.get("parameters", {}).get("properties", {})
+    if not props:
+        return f"- {name}: {fn.get('description', '')} Call it as <{name}/>."
+    if len(props) == 1:
+        key = next(iter(props))
+        call = f'<{name}; "{example_value(props[key])}"/>'
+    else:
+        joined = ", ".join(f'{key}="{example_value(props[key])}"' for key in props)
+        call = f"<{name}; {joined}/>"
+    return f"- {name}: {fn.get('description', '')} Call it as {call}."
+
+
+def tool_prompt(names=None) -> str:
+    """Describe the tag syntax and tool list for the system prompt.
+
+    With `names`, only those tools are rendered and the model is told that the
+    shortlist is request-specific. Without it, the full catalog is returned
+    (used when tool routing is disabled or for documentation/tests).
+    """
     lines = [
         "You can call tools by writing a tag inside your answer; the tag is "
         "replaced by the real tool result before the user sees your message.",
@@ -12147,32 +12444,40 @@ def tool_prompt() -> str:
         "<parameter=...> or [tool(...)]: those are not understood and would be read aloud.",
         "Write your whole answer as plain text with the tag exactly where the "
         "result belongs. Never guess tool data and never write a tool's result "
-        "yourself. Whenever the user asks for the weather, the time or the news, "
+        "yourself. Whenever the user asks for the weather or the news, "
         "write a fresh tag, even if you did it earlier in this conversation: "
         "results from earlier messages are out of date, and without a tag you "
-        "cannot know the answer. Timers, reminders, alarms, the stopwatch and the "
+        "cannot know the answer. The current date and time is given in this "
+        "prompt; use it for date and time questions, or write <get_time/> if "
+        "you need to check it again. Timers, reminders, alarms, the stopwatch and the "
         "volume work only through tags too: you cannot set or change them any other "
         "way, so never say one is done unless you wrote its tag. When the user asks "
         "for a timer or reminder but gives no time, ask when instead of guessing. "
+        "For anything recurring (every day, every Monday, weekdays, daily), use an "
+        "automation tag described below, never a timer, reminder or calendar tag. "
         "Do not label your answer (no 'Sure:', no "
-        "'Confirmation:') and never describe or repeat the tag in your own words.",
-        "",
-        "Available tools:",
+        "'Confirmation:') and never describe or repeat the tag in your own words, "
+        "and never wrap your answer in tags like <answer>.",
     ]
-    for spec in TOOLS:
-        fn = spec.get("function", {})
-        name = fn.get("name", "")
-        props = fn.get("parameters", {}).get("properties", {})
-        if not props:
-            lines.append(f"- {name}: {fn.get('description', '')} Call it as <{name}/>.")
-            continue
-        if len(props) == 1:
-            key = next(iter(props))
-            call = f'<{name}; "{example_value(props[key])}"/>'
-        else:
-            joined = ", ".join(f'{key}="{example_value(props[key])}"' for key in props)
-            call = f"<{name}; {joined}/>"
-        lines.append(f"- {name}: {fn.get('description', '')} Call it as {call}.")
+    if names is None:
+        specs = TOOLS
+        lines += ["", "Available tools:"]
+    else:
+        wanted = list(dict.fromkeys(names))
+        by_name = {spec.get("function", {}).get("name"): spec for spec in TOOLS}
+        specs = [by_name[name] for name in wanted if name in by_name]
+        lines += [
+            "",
+            "Tools available for this request (a shortlist chosen from the catalog):",
+        ]
+    lines += [_spec_prompt_line(spec) for spec in specs]
+    if names is not None:
+        lines += [
+            "",
+            "Other tool areas exist: " + " · ".join(TOOL_GROUPS) + ".",
+            "Use only the tool names listed above; never invent a tool name. "
+            "If none fits, answer briefly without calling a tool.",
+        ]
     return "\n".join(lines)
 
 

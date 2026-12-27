@@ -2,13 +2,13 @@
 
 # Kate · LLM
 
-**The local brain of a 304-tool voice assistant.**
+**The local brain of a voice assistant.**
 
 One model. Plain-text tags. No cloud LLM calls.
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![LM Studio](https://img.shields.io/badge/LM%20Studio-local-6E56CF)
-![Tools](https://img.shields.io/badge/tools-304-16A34A)
+![Tools](https://img.shields.io/badge/tools-shortlisted%20per%20request-16A34A)
 ![License](https://img.shields.io/badge/license-MIT-0EA5E9)
 
 </div>
@@ -17,7 +17,7 @@ One model. Plain-text tags. No cloud LLM calls.
 >
 > `ask()` sends the turn to a local model. The model replies in plain text and drops tool tags inline, like `<get_weather; "Prague"/>`. Before anything is spoken, Python replaces those tags with live results. The model never has to *know* today's weather, the news, or the time — it only has to know **how to ask**.
 
-This folder is the LLM layer of [Kate](../README.md): the part between speech recognition and speech synthesis. It owns the conversation, the 304-tool catalog, and the scheduler that runs little workflows later on its own.
+This folder is the LLM layer of [Kate](../README.md): the part between speech recognition and speech synthesis. It owns the conversation, the tool catalog and shortlist, and the scheduler that runs little workflows later on its own.
 
 ---
 
@@ -39,10 +39,10 @@ This folder is the LLM layer of [Kate](../README.md): the part between speech re
 | Property | Value |
 |---|---|
 | **Entry point** | [`main.py`](main.py) → `ask()` |
-| **Model** | Any OpenAI-compatible server. Default: [LM Studio](https://lmstudio.ai/) + `qwen3.5-4b` |
-| **Endpoint** | The LM Studio URL configured by `LM_URL` in `main.py` — loopback or a LAN host |
+| **Model** | Any OpenAI-compatible server, configured with `KATE_LLM_MODEL`; the quick start uses [LM Studio](https://lmstudio.ai/) + `qwen3.5-4b` |
+| **Endpoint** | The chat-completions URL from `LM_URL` — loopback or a LAN host |
 | **Tool protocol** | Prompt-driven inline tags — **not** native function calling |
-| **Tool catalog** | **304** Python functions returning speech-ready strings |
+| **Tool catalog** | 304 Python functions returning speech-ready strings; only the relevant ones are sent per turn (default limit 20) |
 | **Automation blocks** | Any registered tool; the same catalog powers chat and schedules |
 | **Memory** | Last 12 messages (6 exchanges); reset after 10 minutes idle |
 | **Dependencies** | `requests`; `psutil` is optional (only for `pc_status`); `yt-dlp` + `av` for music playback |
@@ -52,16 +52,18 @@ This folder is the LLM layer of [Kate](../README.md): the part between speech re
 | File | Responsibility |
 |---|---|
 | [`main.py`](main.py) | One turn: prompt assembly, LM Studio call, streaming, memory, `/continue` |
-| [`tools.py`](tools.py) | 304 tool functions, the tool spec catalog, tag parser, timers and personal data |
+| [`tools.py`](tools.py) | Tool functions and specs, per-request shortlist, tag parser, timers and personal data |
 | [`automatization.py`](automatization.py) | Recurring workflows, trigger parsing, the scheduler and automation tags |
 | [`music.py`](music.py) | YouTube search, cached download and PyAV decoding for `play_music` |
 
 ### Why this design is interesting
 
-- **It works with models that cannot call functions.** The tool catalog is rendered into the system prompt as plain text. Any local model that can follow instructions can use it.
+- **Only the relevant tools reach the model.** Instead of pasting all 300+ descriptions (and every automation block) into every request, `select_tools()` scores the catalog against the user's words, keeps the tools used in the previous turn, and adds a small core for common voice requests. The full reference catalog stays in the README; the model sees a short list it can actually handle.
+- **It works with models that cannot call functions.** The tool shortlist is rendered into the system prompt as plain text. Any local model that can follow instructions can use it.
 - **The model proposes; Python disposes.** Tags are parsed by a forgiving hand-written scanner, not by trusting the model. A malformed or unknown tag is left alone instead of being executed.
 - **One catalog powers two features.** Every tool is automatically also an automation block, so a new capability works in chat and in scheduled workflows at the same time.
-- **Speech comes first.** Replies are capped at 128 tokens, written to be read aloud, and streamed sentence by sentence while the model is still generating.
+- **Some turns never reach the model.** "What can you do?", a bare "okay" or "thanks", a question about identifying a song, and an explicit "remind me every Monday at 9 to ..." all have deterministic fast paths in `ask()`. Small models cannot turn them into a tool dump, an accidental goodbye, a refusal, or a one-off reminder.
+- **Speech comes first.** Replies are capped by `KATE_LLM_MAX_TOKENS` (default 1024, with one larger retry if a reasoning model returns nothing visible), written to be read aloud, and streamed sentence by sentence while the model is still generating.
 
 ---
 
@@ -69,8 +71,8 @@ This folder is the LLM layer of [Kate](../README.md): the part between speech re
 
 ### 1. Start LM Studio
 
-1. Open [LM Studio](https://lmstudio.ai/) and load a model. The project default is `qwen3.5-4b` for low latency.
-2. Start the LM Studio server on port `1234`. If it runs on another computer, set `LM_URL` in `main.py` to that address.
+1. Open [LM Studio](https://lmstudio.ai/) and load a model. The quick start uses `qwen3.5-4b` for low latency.
+2. Start the LM Studio server on port `1234`. If it runs on another computer, set `LM_URL` in `.env` to that address.
 3. Leave the model loaded — Kate connects to it for every turn.
 
 If you use a different model ID, set it in `.env`:
@@ -130,33 +132,33 @@ flowchart LR
     F --> G["resolve_tool_tags()"]
     G --> H["spoken text<br/>+ /continue"]
     H --> I["TTS / speaker"]
-    G -. "HTTP + local JSON" .-> J["304 tools"]
+    G -. "HTTP + local JSON" .-> J["selected tools"]
     F -. "writes" .-> K["automatizations.json"]
     K -. "read by" .-> L["scheduler_loop()"]
     L -. "runs later" .-> J
 ```
 
-1. **Assemble the prompt.**
-   The system prompt is joined with `tool_prompt()` and `automation_prompt()`, then the last 12 messages are appended. The assistant's previous raw replies stay in history *with their tags*, so the model keeps seeing itself use tools. The result the user actually heard is attached to the latest user turn, so follow-up questions still make sense.
+1. **Fast paths and prompt assembly.**
+   Canonical capability questions, bare acknowledgments (when no reply is pending), song-identification questions and explicit recurring reminders are answered directly without a model call. For everything else, `select_tools()` picks the tools relevant to the latest message and adds any tools used in the previous reply. The system prompt is joined with `tool_prompt(selected)`, a short automation hint (or `automation_prompt(selected)` when the request is about something recurring), and the last 12 messages. The assistant's previous raw replies stay in history *with their tags*, so the model keeps seeing itself use tools. The result the user actually heard is attached to the latest user turn, so follow-up questions still make sense.
 
 2. **Generate.**
-   `_post()` sends the request to LM Studio with `max_tokens: 128`, `reasoning_effort: "none"`, and an optional streaming callback. A reused `requests.Session` keeps the local TCP connection warm between turns.
+   `_post()` sends the request to LM Studio with `max_tokens` from `KATE_LLM_MAX_TOKENS` (default 1024), `reasoning_effort: "none"`, and an optional streaming callback. A reused `requests.Session` keeps the local TCP connection warm between turns. If the host passes `cancel` (a `threading.Event` set by barge-in), the open response is closed promptly and `ask()` raises `TurnCancelled` without saving the half-finished turn.
 
-3. **Strip private thinking.**
-   `strip_think()` removes the model's hidden thinking blocks, including incomplete ones from a cut-off generation.
+3. **Strip private thinking and stray wrappers.**
+   `strip_think()` removes the model's hidden thinking blocks, including incomplete ones from a cut-off generation. `_clean_reply()` removes wrapper tags like `<answer>`, code fences and model control tokens some models add around plain text. `normalize_model_tool_calls()` rewrites native function-call markup (`<|tool_call_start|>...`, `<tool_call>{...}</tool_call>`, `<function=...>`) into the inline tag syntax before resolution, and saved history is healed the same way on load.
 
 4. **Resolve tags, in a deliberate order.**
    Automations run first, then tools. Tool results come from the internet and are inserted **last**, so a headline can never smuggle in a tag that gets executed, and a tool tag inside an automation definition is not run early.
 
 5. **Guard live data.**
-   If the user asked for news, weather, time or another live fact and the model answered without a tag, the reply is probably invented. Kate quietly asks the model once more with a nudge. The user never sees the retry.
+   The current local date and time are added to the system prompt on every turn, so small models never guess the weekday from stale training data. If the user asked for news, weather or another live fact and the model answered without a tag, the reply is probably invented. Kate quietly asks the model once more with a nudge and a wider tool shortlist. The user never sees the retry.
 
-6. **Handle the continuation signal and save.**
-   `split_continue()` extracts `/continue` from the reply. The raw turn is saved atomically to `memory.json`, and the cleaned reply is returned to the host, marker and all.
+6. **Handle the continuation signal, recover from empty replies, and save.**
+   Empty or punctuation-only replies are retried once with a short nudge and a larger token budget (reasoning models can spend the first budget entirely on hidden thinking), then replaced by a spoken fallback so Kate never answers with silence. `split_continue()` extracts `/continue` from the reply. The raw turn is saved atomically to `memory.json`, and the cleaned reply is returned to the host, marker and all.
 
 ### Streaming, with a safety switch
 
-When a host passes `on_sentence`, Kate streams **complete sentences** to TTS while the model is still writing. Streaming is automatically disabled for queries that need fresh data or have side effects — weather, news, timers, reminders, calculations, volume changes, and so on. For those, the full reply is generated and resolved first. That is why a fast voice answer and a correct tool answer can take slightly different paths.
+When a host passes `on_sentence`, Kate streams **complete sentences** to TTS while the model is still writing. Streaming is automatically disabled for queries that need fresh data or have side effects — weather, news, timers, reminders, calculations, volume changes, music playback, and so on. For those, the full reply is generated and resolved first. That is why a fast voice answer and a correct tool answer can take slightly different paths.
 
 ---
 
@@ -190,13 +192,15 @@ The parser is deliberately forgiving, because small models drift:
 
 Unknown tool names and tags that are never closed are **left as text**, not executed. A tool that raises returns a speakable apology instead of crashing the turn. Arguments are fitted to the tool's real parameters, so an extra or misspelled name is dropped rather than breaking the call.
 
+Some local models ignore the prompt and emit their native tool-call format anyway. Kate recognizes the common `<|tool_call_start|>[get_weather(location="Prague")]<|tool_call_end|>`, `<tool_call>{"name": ..., "arguments": ...}</tool_call>` and `<function=get_weather>...</function>` shapes and converts them to a normal inline tag, so the call still runs and markup is never read aloud.
+
 > The OpenAI-style specs in `tools.py` are not sent as a native `tools` payload. They are the single source of truth used to render the text prompt, which is why any local model can play.
 
 ---
 
 ## The tool catalog
 
-**304 tools**, grouped by what they are for. Each one returns a short string designed to be spoken, not raw JSON.
+**304 tools**, grouped by what they are for. Each one returns a short string designed to be spoken, not raw JSON. This is the complete reference; at runtime `ask()` only sends the model the request-specific shortlist described above.
 
 <details open>
 <summary><b>Time, weather & sky</b> · 35 tools</summary>
@@ -600,7 +604,7 @@ Unknown tool names and tags that are never closed are **left as text**, not exec
 
 </details>
 
-> **Adding your own:** see [Extending the catalog](#extending-the-catalog). The tool prompt and the automation block list are generated from the same `TOOLS` list, so the two features stay in sync.
+> **Adding your own:** see [Extending the catalog](#extending-the-catalog). The tool prompt, the automation block list and the per-request selector all come from the same `TOOLS` list, so the features stay in sync.
 
 ---
 
@@ -704,10 +708,12 @@ What day should I remind you?
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `KATE_LLM_MODEL` | `qwen3.5-4b` | Model ID requested from LM Studio |
-| `LM_URL` | set in `main.py` | Endpoint of the LM Studio server — loopback or a LAN address |
+| `KATE_LLM_MODEL` | `qwen3.5-4b` in `example-dotenv` | Model ID requested from LM Studio |
+| `LM_URL` | `http://localhost:1234/v1/chat/completions` in `example-dotenv` | Endpoint of the LM Studio server — loopback or a LAN address |
+| `LM_API_KEY` | — | Bearer token when the server requires authentication (for example Unsloth Studio) |
+| `KATE_LLM_MAX_TOKENS` | `1024` | Reply token cap; reasoning models count hidden thinking toward it |
 
-The request deliberately uses `max_tokens: 128` and `reasoning_effort: "none"`. Short answers are faster to speak, and skipping hidden reasoning keeps latency down on small local models.
+The request uses `max_tokens` from `KATE_LLM_MAX_TOKENS` (default `1024`) and `reasoning_effort: "none"`. Short answers are faster to speak, and skipping hidden reasoning keeps latency down on small local models. When a reasoning model still returns an empty visible reply (its hidden thinking used the whole cap), `ask()` retries once with a larger budget before using the spoken fallback.
 
 ### Integrations
 
@@ -734,6 +740,8 @@ Forecasts, geocoding, air quality, pollen and world time use Open-Meteo. Currenc
 | `EXPENSE_CURRENCY` | — | Currency label for expenses and fuel cost |
 | `BRIEFING_NEWS` | `1` | Set to `0` to leave news out of the daily briefing |
 | `DISABLED_TOOLS` | — | Comma-separated extra tool names to hide from the catalog at import time |
+| `KATE_TOOL_LIMIT` | `20` | Target number of tools shortlisted into a request (the core set and recently used tools are always included) |
+| `KATE_TOOL_ROUTING` | `1` | Set to `0` to send the full catalog every turn (slower; for debugging or huge-context models) |
 
 ### Paths
 
@@ -777,16 +785,24 @@ text, keep_listening = split_continue(reply)
 
 | Function | Returns | Notes |
 |---|---|---|
-| `ask(input, system=..., temperature=0.7, on_sentence=None)` | `str` | Runs a whole turn, resolves tags, persists memory |
+| `ask(input, system=..., temperature=0.7, on_sentence=None, cancel=None)` | `str` | Runs a whole turn, resolves tags, persists memory; `cancel` is an optional `threading.Event` and raises `TurnCancelled` |
 | `reset_memory()` | `None` | Forgets the conversation in RAM and on disk |
 | `split_continue(text)` | `(str, bool)` | Removes `/continue`; `True` means keep listening |
 | `strip_think(text)` | `str` | Removes model thinking blocks |
+| `normalize_model_tool_calls(text)` | `str` | Rewrites native model tool-call markup as inline tags |
+| `check_server(timeout=2.0)` | `(bool, str)` | Preflight check for the LLM endpoint with a human-readable status |
+| `llm_error_reply(exc)` | `str` | Short spoken explanation for a failed LLM request |
+| `TurnCancelled` | exception | Raised when a turn is cancelled by the host |
 
 ### Tools
 
 | Function | Returns | Notes |
 |---|---|---|
-| `tool_prompt()` | `str` | Renders the catalog for the system prompt |
+| `tool_prompt(names=None)` | `str` | Renders the catalog for the system prompt; pass a list of names for a shortlist |
+| `select_tools(query, limit=None, include=())` | `list[str]` | Picks the relevant tool names for one request |
+| `used_tools(text)` | `list[str]` | Tool names that appear in tags in text |
+| `wants_automation(text)` | `bool` | Whether a request is about something recurring or scheduled |
+| `capability_summary()` | `str` | Short spoken answer for "what can you do?" style questions |
 | `resolve_tool_tags(text)` | `(str, int)` | Replaces tags; returns the number of calls |
 | `call_tool(name, arguments)` | `str` | Calls one tool by name; accepts a dict, JSON, or a single value |
 | `timer_loop(stop_event=None, handler=None, interval=1.0)` | `None` | Fires due timers and reminders |
@@ -802,7 +818,10 @@ text, keep_listening = split_continue(reply)
 | `scheduler_loop(stop_event=None, handler=None, interval=15.0, path=None)` | `None` | Checks and runs due workflows |
 | `run_due(path=None, now=None)` | `list[(automation, result)]` | Non-blocking check |
 | `resolve_automation_tags(text, path=None)` | `(str, int)` | Creates, lists or removes workflows from tags |
+| `automation_prompt(names=None)` | `str` | Renders the automation tag syntax; pass tool names to list only those blocks |
+| `blocks(names=None)` | `list[dict]` | All automation block specs, or only the named ones |
 | `quick_command(text, path=None, last_reply="")` | `str \| None` | Deterministic bulk-removal fast path |
+| `quick_recurring_reminder(text, path=None)` | `str \| None` | Deterministic "remind me every Monday at 9 to ..." fast path |
 | `create(time_text, actions_text, name="", path=None)` | `(automation, error, is_new)` | Low-level creation |
 | `remove_many(identifier, path=None, remove_all=False, count=1)` | `(removed, message)` | Fuzzy removal |
 
@@ -843,7 +862,7 @@ The existing integrations are in [`Final/main.py`](../Final/main.py) for the PC 
 
 ## Extending the catalog
 
-Adding a tool automatically adds it to the chat prompt and makes it available as an automation block.
+Adding a tool automatically adds it to the catalog, the per-request shortlist and the automation blocks.
 
 1. **Write a function** that returns one short, speech-friendly string.
 
@@ -888,7 +907,7 @@ Restart the host after changing the catalog: tools and tags are built at import 
 
 ## Design notes
 
-- **Prompts are the API.** There is no native function calling and no hidden orchestration framework. The catalog, syntax and examples are plain text, which makes the behavior auditable and portable.
+- **Prompts are the API.** There is no native function calling and no hidden orchestration framework. The catalog, syntax and examples are plain text, which makes the behavior auditable and portable. Only the shortlist for the current request is rendered, so the model stays fast and focused.
 - **The parser is intentionally lenient.** Small models forget closing slashes, switch quote styles and invent spacing. Accepting those variants keeps a 1.7B model usable without weakening execution safety. Arguments are matched to the tool's real parameter names, and leftovers are ignored instead of crashing the turn.
 - **Internet text is inserted last.** Automation tags are resolved before tool tags, and tool output never gets a second pass. A malicious headline cannot become an executable tag.
 - **A busy service gets one more chance.** Every outbound HTTP call retries once on a rate limit, a server error or a dropped connection. A short pause is better than turning a temporary hiccup into an apology.

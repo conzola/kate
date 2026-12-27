@@ -3,3 +3,14 @@ WEATHER_BASE_URL=https://api.weatherapi.com/v1
 NEWS_BASE_URL=https://news.google.com/rss
 LM_URL=http://localhost:1234/v1/chat/completions
 KATE_LLM_MODEL=qwen3.5-4b
+# Unsloth Studio only: bearer token from Settings -> API (uncomment and fill in if auth is on)
+# LM_API_KEY=sk-unsloth-...
+# KATE_LLM_MAX_TOKENS=1024
+# Per-request tool shortlist (set routing to 0 to send the full catalog every turn)
+# KATE_TOOL_LIMIT=20
+# KATE_TOOL_ROUTING=1
+# Voxtral ASR (defaults: 4-bit quantized, 960 ms streaming delay)
+# KATE_ASR_QUANT=4bit
+# KATE_ASR_LATENCY_MS=960
+# Short earcon when the PC wake word fires (set to 0 to mute)
+# KATE_SOUND_CUES=1

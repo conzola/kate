@@ -57,13 +57,18 @@ from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 ROOT = Path(__file__).resolve().parents[2]  # .../kate, where ASR/, LLM/ and TTS/ live
 sys.path.append(str(ROOT))
 
-from ASR.main import model as asr_model, warmup as warmup_asr
-from LLM.automatization import quick_command, scheduler_loop   # quick_command: 'delete all my news automations'
-from LLM.main import ask, reset_memory, split_continue
-from LLM.music import DOWNLOAD_TIMEOUT, MusicJob, display_title as music_title, pcm_chunks
-from LLM.tools import (clear_music_requests, effective_volume, set_audio_target,
+print("[Kate] Starting the ESP32 bridge...", flush=True)
+print("[Kate] Loading speech recognition (the first run may download model weights)...", flush=True)
+from ASR.main import model as asr_model, trim_silence, warmup as warmup_asr  # noqa: E402
+print("[Kate] Loading the voice...", flush=True)
+from TTS.main import (SAMPLE_RATE as TTS_RATE, audio_from_futures, cancel_futures,  # noqa: E402
+                      clean_text, submit_text, warmup)
+print("[Kate] Loading the assistant...", flush=True)
+from LLM.automatization import quick_command, scheduler_loop   # noqa: E402
+from LLM.main import ask, llm_error_reply, reset_memory, split_continue  # noqa: E402
+from LLM.music import DOWNLOAD_TIMEOUT, MusicJob, display_title as music_title, pcm_chunks  # noqa: E402
+from LLM.tools import (clear_music_requests, effective_volume, set_audio_target,  # noqa: E402
                        take_music_request, timer_loop)
-from TTS.main import SAMPLE_RATE as TTS_RATE, stream_generate_audio, warmup
 
 set_audio_target("esp32")        # play_music queues a job instead of opening the PC browser
 
@@ -163,6 +168,7 @@ def transcribe(pcm: bytes) -> str:
     peak = float(np.max(np.abs(audio)))
     if NORMALIZE and 0 < peak < TARGET_PEAK:
         audio = audio * min(TARGET_PEAK / peak, MAX_GAIN)
+    audio = trim_silence(audio, ESP_RATE)
     if SAVE_DEBUG_WAV:
         try:
             sf.write(str(DEBUG_WAV), audio, ESP_RATE)
@@ -172,7 +178,7 @@ def transcribe(pcm: bytes) -> str:
     return (results[0].text or "").strip()
 
 
-def decide(text: str):
+def decide(text: str, on_sentence=None):
     """Same command handling as main.py. Returns (reply_text_or_None, keep_listening)."""
     global _last_reply
     norm = _normalize(text)
@@ -187,7 +193,7 @@ def decide(text: str):
         log_line("Kate", "Goodbye.")
         return "Goodbye.", False
     if any(p in norm for p in REPEAT_PHRASES):
-        return _last_reply, False
+        return _last_reply or "I haven't said anything yet.", False
     # "delete every news automation" is handled directly: it never depends on the LLM writing the right tag
     quick = quick_command(text, last_reply=_last_reply or "")
     if quick:
@@ -196,10 +202,10 @@ def decide(text: str):
         log_line("Kate", quick)
         return quick, quick.rstrip().endswith("?")
     try:
-        reply = ask(text)
+        reply = ask(text, on_sentence=on_sentence)
     except Exception as exc:
-        print(f"LLM error: {exc}")
-        return "Sorry, something went wrong on my side.", False
+        print(f"LLM error: {exc}", flush=True)
+        return llm_error_reply(exc), False
     reply, keep_going = split_continue(reply)
     _last_reply = reply
     log_line("You", text)
@@ -207,26 +213,62 @@ def decide(text: str):
     return reply, keep_going
 
 
+def _reply_futures(reply: str, spoken: list, submitted: list) -> list:
+    """TTS futures covering the whole reply, reusing sentences already queued during streaming."""
+    if not spoken:
+        return submit_text(reply)
+    spoken_prefix = clean_text(" ".join(spoken))
+    clean_reply = clean_text(reply)
+    if spoken_prefix and clean_reply.startswith(spoken_prefix):
+        remainder = clean_reply[len(spoken_prefix):].lstrip()
+        if remainder:
+            submitted.extend(submit_text(remainder))
+        return submitted
+    # Streamed sentences do not match the final resolved reply (for example a
+    # tool tag changed it): drop that pre-synthesized audio and speak the full reply.
+    cancel_futures(submitted)
+    return submit_text(reply)
+
+
 def process_turn(pcm: bytes):
     if len(pcm) < 2:                 # the ESP32 renewing its idle, pre-opened connection
-        return None, False, None, None
+        return None, False, None, None, []
     with _PIPE_LOCK:
         clear_music_requests()       # never replay a job left over from a failed turn
         t0 = time.monotonic()
         text = transcribe(pcm)
         t1 = time.monotonic()
-        print(f"You: {text!r}  ({len(pcm) / 2 / ESP_RATE:.1f}s of audio, ASR {t1 - t0:.2f}s)")
-        reply, keep_going = decide(text)
+        if text:
+            print(f"You: {text!r}  ({len(pcm) / 2 / ESP_RATE:.1f}s of audio, ASR {t1 - t0:.2f}s)", flush=True)
+        else:
+            print(f"You: (nothing heard)  ({len(pcm) / 2 / ESP_RATE:.1f}s of audio, ASR {t1 - t0:.2f}s)", flush=True)
+        spoken = []
+        submitted = []
+
+        def on_sentence(sentence: str) -> None:
+            # Safe LLM sentences are sent to Kokoro immediately, while the rest
+            # of the reply is still being generated. Futures stay in order.
+            spoken.append(sentence)
+            submitted.extend(submit_text(sentence))
+
+        reply, keep_going = decide(text, on_sentence=on_sentence)
         music = take_music_request()
         if music is not None:
             # The tool result is not spoken: the host says its own short confirmation
             # and then streams the music in the same WAV response.
+            cancel_futures(submitted)
+            submitted = []
             keep_going = False
             reply = f"Playing {music_title(music.request.title)}."
+        elif reply:
+            submitted = _reply_futures(reply, spoken, submitted)
+        else:
+            cancel_futures(submitted)
+            submitted = []
         t2 = time.monotonic()
         print(f"Kate: {reply!r}  (LLM {t2 - t1:.2f}s, continue={keep_going})")
     timing = {"t_asr_start": t0, "t_asr_done": t1, "asr": t1 - t0, "llm": t2 - t1}
-    return reply, keep_going, timing, music
+    return reply, keep_going, timing, music, submitted
 
 
 _chime_cache = None
@@ -247,11 +289,16 @@ def chime_pcm() -> bytes:
     return _chime_cache
 
 
-def tts_pcm_chunks(text: str):
-    """Each TTS chunk as 16-bit PCM, as soon as it is synthesized."""
-    for chunk, _sr in stream_generate_audio(text):
+def futures_pcm_chunks(futures: list):
+    """Each submitted TTS chunk as 16-bit PCM, in order, as soon as it is synthesized."""
+    for chunk, _sr in audio_from_futures(futures):
         pcm = np.clip(np.asarray(chunk, dtype=np.float32), -1.0, 1.0)
         yield (pcm * 32767.0).astype("<i2").tobytes()
+
+
+def tts_pcm_chunks(text: str):
+    """Each TTS chunk as 16-bit PCM, as soon as it is synthesized."""
+    yield from futures_pcm_chunks(submit_text(text))
 
 
 def _pull_first(gen):
@@ -338,9 +385,9 @@ async def music_response(http_request: Request, job: MusicJob, timing: dict):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("Warming up speech recognition...")
+    print("Warming up speech recognition...", flush=True)
     await run_in_threadpool(warmup_asr)
-    print("Warming up the voice...")
+    print("Warming up the voice...", flush=True)
     await run_in_threadpool(warmup)
 
     def on_automation(result: str, automation: dict) -> None:
@@ -357,7 +404,7 @@ async def lifespan(app: FastAPI):
                      daemon=True).start()
     threading.Thread(target=timer_loop, args=(_stop_automations, on_timer),
                      daemon=True).start()
-    print("Ready. Waiting for the ESP32.")
+    print("Ready. Waiting for the ESP32.", flush=True)
     yield
     _stop_automations.set()
 
@@ -370,7 +417,7 @@ async def talk(request: Request):
     pcm = bytearray()
     async for chunk in request.stream():
         pcm.extend(chunk)
-    reply, keep_going, timing, music = await run_in_threadpool(process_turn, bytes(pcm))
+    reply, keep_going, timing, music, futures = await run_in_threadpool(process_turn, bytes(pcm))
     if music is not None:
         return await music_response(request, music, timing)
     if not reply:
@@ -379,9 +426,9 @@ async def talk(request: Request):
             print(f"Latency: {latency}")
         return Response(status_code=204, headers=reply_headers(keep_going, latency))
 
-    # Synthesize the first chunk BEFORE sending the headers: the response then starts with
-    # audio that is ready, and the complete latency line can travel in X-Latency.
-    chunks = tts_pcm_chunks(reply)
+    # TTS was already started from streamed LLM sentences while the rest of
+    # the reply was generated; wait for the first chunk before sending headers.
+    chunks = futures_pcm_chunks(futures)
     first = await run_in_threadpool(_pull_first, chunks)
     if first is None:
         latency = format_latency(timing)

@@ -16,6 +16,7 @@ import io
 import re
 import threading
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -23,11 +24,18 @@ import soundfile as sf
 import torch
 from kokoro import KPipeline
 
+# Third-party model construction emits deprecation/dropout notes that are not
+# useful in Kate's (voice-first) startup output.
+warnings.filterwarnings("ignore", message=".*dropout option adds dropout.*")
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
 VOICE = "af_heart"
 SPEED = 1.0
 LANG_CODE = "a"          # 'a' = American English, 'b' = British English
 SAMPLE_RATE = 24000      # Kokoro's native output rate
 OUTPUT_WAV = "output_custom_voice.wav"
+KOKORO_REPO_ID = "hexgrad/Kokoro-82M"
 
 # Local synthesis time grows with text length (no fixed server cost any more),
 # so keep the first chunk short and let later chunks be a bit longer.
@@ -41,12 +49,13 @@ _SENTENCE_RE = re.compile(r"[^.!?]*[.!?]+|[^.!?]+$")
 
 # ---- load the model once, on the GPU if there is one -------------------------
 _device = "cuda" if torch.cuda.is_available() else "cpu"
-if _device == "cpu":
-    print("WARNING: CUDA not available to PyTorch - Kokoro will run on the CPU (slower).")
 try:
-    _pipeline = KPipeline(lang_code=LANG_CODE, device=_device)
-except TypeError:  # older kokoro versions have no `device` argument
-    _pipeline = KPipeline(lang_code=LANG_CODE)
+    _pipeline = KPipeline(lang_code=LANG_CODE, repo_id=KOKORO_REPO_ID, device=_device)
+except TypeError:  # older kokoro versions have no `device` or `repo_id` argument
+    try:
+        _pipeline = KPipeline(lang_code=LANG_CODE, repo_id=KOKORO_REPO_ID)
+    except TypeError:
+        _pipeline = KPipeline(lang_code=LANG_CODE)
 _lock = threading.Lock()  # the pipeline is not safe to call from two threads at once
 _executor = ThreadPoolExecutor(max_workers=PREFETCH_WORKERS)
 
@@ -162,6 +171,35 @@ def _synth_chunk(chunk_text: str):
     return _trim_and_fade(_synth_array(chunk_text), SAMPLE_RATE), SAMPLE_RATE
 
 
+def submit_text(text: str, max_words: int = MAX_WORDS) -> list:
+    """Queue all chunks of text for synthesis now and return their futures in order.
+
+    Callers that receive text in pieces (for example, LLM sentences as they
+    stream in) can call this as soon as a piece is ready. The single synthesis
+    worker then keeps busy with the next piece while the previous one plays.
+    """
+    return [_executor.submit(_synth_chunk, c) for c in split_text(text, max_words)]
+
+
+def cancel_futures(futures: list) -> None:
+    """Drop queued synthesis work that is not needed any more (barge-in / replaced reply)."""
+    for future in futures:
+        future.cancel()
+
+
+def audio_from_futures(futures: list, stop=None):
+    """Yield (audio, sample_rate) for already submitted futures, in order.
+
+    `stop` is an optional callable: as soon as it returns True the remaining
+    futures are cancelled and generation ends early (barge-in).
+    """
+    for i, future in enumerate(futures):
+        if stop is not None and stop():
+            cancel_futures(futures[i:])
+            break
+        yield future.result()
+
+
 def stream_generate_audio(input_text: str, max_words: int = MAX_WORDS, stop=None):
     """Yield (audio, sample_rate) per chunk, in order.
 
@@ -171,13 +209,7 @@ def stream_generate_audio(input_text: str, max_words: int = MAX_WORDS, stop=None
     `stop` is an optional callable: as soon as it returns True the remaining
     futures are cancelled and generation ends early (barge-in).
     """
-    futures = [_executor.submit(_synth_chunk, c) for c in split_text(input_text, max_words)]
-    for i, f in enumerate(futures):
-        if stop is not None and stop():
-            for leftover in futures[i:]:
-                leftover.cancel()
-            break
-        yield f.result()
+    yield from audio_from_futures(submit_text(input_text, max_words), stop=stop)
 
 
 if __name__ == "__main__":

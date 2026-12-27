@@ -5,9 +5,8 @@
 #   kate-env\Scripts\activate      (Windows)   /   source kate-env/bin/activate   (Linux/macOS)
 #   pip install -r requirements.txt
 #
-# GPU note: Faster-Whisper uses CTranslate2 and CUDA when available; it falls
-# back to CPU int8 otherwise. On Windows it can use the CUDA/cuDNN DLLs bundled
-# with the project's CUDA-enabled PyTorch build.
+# GPU note: Voxtral is loaded 4-bit with bitsandbytes on CUDA and falls back to
+# full precision on CPU. Use the CUDA-enabled PyTorch build for GPU inference.
 #
 # The LLM itself is not a dependency here: LLM/main.py talks to LM Studio on
 # http://127.0.0.1:1234, which you run separately.
@@ -15,8 +14,10 @@
 # --- audio + models ---------------------------------------------------------
 numpy==2.5.2
 torch==2.11.0
-faster-whisper==1.2.1    # ASR/main.py: tiny.en speech recognition
-ctranslate2==4.8.4       # GPU-accelerated Whisper inference engine
+transformers==5.27.1     # ASR/main.py: Voxtral Mini 4B Realtime 2602
+accelerate==1.12.0       # device_map / quantized model loading
+bitsandbytes==0.51.0     # ASR/main.py: 4-bit quantization for Voxtral
+mistral-common[audio]==1.13.1  # Voxtral processor / Tekken tokenizer
 kokoro==0.9.4            # TTS/main.py: Kokoro-82M speech synthesis
 pymicro-wakeword==2.5.0  # Hey_Kate/listen_kate.py: "Hey Kate" wake word on the PC
 pymicro-features==2.0.2  # audio frontend used by pymicro-wakeword
